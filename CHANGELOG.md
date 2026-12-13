@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 (2026-12-13)
+
+- Add the explicit crates.io documentation link to docs.rs.
+
 ## 0.1.0 (2026-12-13)
 
 Initial standalone release extracted from `transaction-rules` and extended for checked calculations, configurable weekends, joint calendars, and compiled availability indexes:

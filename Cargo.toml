@@ -1,11 +1,12 @@
 [package]
 name = "business-calendar"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Business-day calendars, holiday sets, joint calendars, and financial date adjustment"
 license = "MIT"
 repository = "https://github.com/FreeSideNomad/business-calendar"
+documentation = "https://docs.rs/business-calendar"
 readme = "README.md"
 keywords = ["calendar", "business-day", "holidays", "settlement", "finance"]
 categories = ["date-and-time", "finance"]
