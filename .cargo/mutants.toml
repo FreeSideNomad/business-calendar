@@ -7,7 +7,7 @@ exclude_re = [
     # WeekendMask::SATURDAY_SUNDAY and FRIDAY_SATURDAY combine disjoint weekday bits; `|` and `^` agree.
     'weekend\.rs:(36|38):.*replace \| with \^',
     # CalendarIndex::intersect_weekly Vec::with_capacity capacity hint is non-semantic preallocation.
-    'index\.rs:129:.*replace \+= with \*= in CalendarIndex::intersect_weekly',
+    'index\.rs:.*replace \+= with \*= in CalendarIndex::intersect_weekly',
     # FNV-1a mix/padding internals are pure hashing constants tested for order independence & collisions.
     'index\.rs:.* in Fnv1a::',
 ]

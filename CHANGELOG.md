@@ -7,8 +7,8 @@ Initial standalone release extracted from `transaction-rules` and extended for c
 - `BusinessDayCalculator` trait (`is_business_day` primitive + checked `try_get_*` defaults and optional `fingerprint`), `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, Rust edition 2024 / MSRV 1.85.
 - `WeekendMask` (`NONE`, `SATURDAY_SUNDAY`, `FRIDAY_SATURDAY`, arbitrary non-empty weekday masks, `union`, and checked bitmask validation).
 - `BusinessDayCalculation` (`AnyDay`, `PreviousBusinessDay`, `NextBusinessDay`, `ClosestBusinessDayOrNext`, `NextBusinessDayThisMonthOrPrevious` with year+month checks).
-- `Calendar` and `HolidayDate` with checked `try_get_*` helpers, legacy saturating `get_*` helpers, `Calendar::combine` (holiday union + weekend mask OR), and optional `serde` feature omitting default Sat/Sun weekend masks from JSON.
+- `Calendar` and `HolidayDate` with checked `try_get_*` helpers, infallible `Calendar::to_index`, `Calendar::combine` (holiday union + weekend mask OR), and optional `serde` feature omitting default Sat/Sun weekend masks from JSON.
 - Direct `CalendarIndex` (normalized `Weekly` sets + reference-backed `Dynamic` calculators/predicates) offering strict `previous_before` / `next_after`, exact inverse `nominal_range`, `intersection`, and order/description-independent `fingerprint()`.
-- `AggregateCalendar` for heterogeneous joint `BusinessDayCalculator` intersection.
+- `CalendarIndex::from_calculators` for heterogeneous calculators and `CalendarIndex::intersection` for compiled indexes.
 - `CalendarError` (`#[non_exhaustive]`) for all invalid configurations and impossible boundary lookups.
 - Standalone integration, Serde, boundary, `proptest`, and 38-OECD-country test suites.

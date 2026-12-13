@@ -125,16 +125,11 @@ where
             }
         }
         BusinessDayCalculation::NextBusinessDayThisMonthOrPrevious => {
-            if let Some(next) = get_next_strict()
-                && next.year() == date.year()
-                && next.month() == date.month()
-            {
+            let same_month = |d: &Date| d.year() == date.year() && d.month() == date.month();
+            if let Some(next) = get_next_strict().filter(same_month) {
                 return Ok(next);
             }
-            if let Some(prev) = get_prev_strict()
-                && prev.year() == date.year()
-                && prev.month() == date.month()
-            {
+            if let Some(prev) = get_prev_strict().filter(same_month) {
                 return Ok(prev);
             }
             Err(CalendarError::NoBusinessDayInMonth {
@@ -165,14 +160,11 @@ pub(crate) fn checked_days_between(from: Date, to: Date) -> i64 {
         - days_from_civil(from.year(), from.month(), from.day())
 }
 
-/// Checked addition of `days` to `date`, returning [`CalendarError::DateOutOfRange`] on overflow.
+/// Checked addition of `days` to `date`, returning `None` on overflow.
 #[inline]
-pub(crate) fn add_days(date: Date, days: i64) -> Result<Date, CalendarError> {
-    let span = jiff::Span::new()
-        .try_days(days)
-        .map_err(|_| CalendarError::DateOutOfRange)?;
-    date.checked_add(span)
-        .map_err(|_| CalendarError::DateOutOfRange)
+pub(crate) fn add_days(date: Date, days: i64) -> Option<Date> {
+    let span = jiff::Span::new().try_days(days).ok()?;
+    date.checked_add(span).ok()
 }
 
 #[cfg(test)]
@@ -268,15 +260,12 @@ mod tests {
         assert_eq!(days_from_civil(-1, 12, 31), -719_529);
 
         let span_days = checked_days_between(Date::MIN, Date::MAX);
-        assert_eq!(add_days(Date::MIN, span_days), Ok(Date::MAX));
-        assert_eq!(add_days(Date::MAX, -span_days), Ok(Date::MIN));
-        assert_eq!(add_days(date(-9999, 1, 2), -1), Ok(Date::MIN));
-        assert_eq!(add_days(Date::MIN, -1), Err(CalendarError::DateOutOfRange));
-        assert_eq!(add_days(Date::MAX, 1), Err(CalendarError::DateOutOfRange));
-        assert_eq!(
-            add_days(Date::MAX, i64::MAX),
-            Err(CalendarError::DateOutOfRange)
-        );
-        assert_eq!(add_days(date(2026, 1, 1), 31), Ok(date(2026, 2, 1)));
+        assert_eq!(add_days(Date::MIN, span_days), Some(Date::MAX));
+        assert_eq!(add_days(Date::MAX, -span_days), Some(Date::MIN));
+        assert_eq!(add_days(date(-9999, 1, 2), -1), Some(Date::MIN));
+        assert_eq!(add_days(Date::MIN, -1), None);
+        assert_eq!(add_days(Date::MAX, 1), None);
+        assert_eq!(add_days(Date::MAX, i64::MAX), None);
+        assert_eq!(add_days(date(2026, 1, 1), 31), Some(date(2026, 2, 1)));
     }
 }

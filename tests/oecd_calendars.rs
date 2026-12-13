@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use business_calendar::jiff::civil::date;
 use business_calendar::{
-    AggregateCalendar, BusinessDayCalculation, Calendar, CalendarIndex, Date, Weekday, WeekendMask,
+    BusinessDayCalculation, Calendar, CalendarIndex, Date, Weekday, WeekendMask,
 };
 
 use oecd::{OECD_CODES, build_all_oecd_calendars, build_calendar};
@@ -17,18 +17,18 @@ fn d(year: i16, month: i8, day: i8) -> Date {
 fn assert_combine_and_aggregate_match(name: &str, calendars: &[Calendar]) {
     let refs: Vec<&Calendar> = calendars.iter().collect();
     let combined = Calendar::combine(name, false, &refs).expect("combined calendar");
-    let combined_idx = combined.to_index().expect("combined index");
+    let combined_idx = combined.to_index();
 
     let arcs = calendars
         .iter()
         .cloned()
         .map(|c| Arc::new(c) as Arc<dyn business_calendar::BusinessDayCalculator>)
         .collect();
-    let agg = AggregateCalendar::new(arcs).expect("aggregate calendar");
+    let agg = CalendarIndex::from_calculators(arcs).expect("aggregate calendar");
     assert_ne!(agg.fingerprint(), 0, "{name}");
 
-    let indexes: Vec<CalendarIndex> = calendars.iter().map(|c| c.to_index().unwrap()).collect();
-    let agg_idx = AggregateCalendar::from_indexes(&indexes).expect("aggregate from indexes");
+    let indexes: Vec<CalendarIndex> = calendars.iter().map(Calendar::to_index).collect();
+    let agg_idx = CalendarIndex::intersection(&indexes).expect("aggregate from indexes");
 
     assert_eq!(combined_idx.fingerprint(), agg_idx.fingerprint(), "{name}");
 
@@ -90,7 +90,7 @@ fn all_38_oecd_calendars_compile_with_order_independent_fingerprints_and_month_e
     ];
 
     for (code, cal) in &all {
-        let idx = cal.to_index().unwrap_or_else(|e| panic!("{code}: {e}"));
+        let idx = cal.to_index();
         let fp = idx.fingerprint();
         assert_ne!(fp, 0, "{code} fingerprint must be non-zero");
 
@@ -100,7 +100,7 @@ fn all_38_oecd_calendars_compile_with_order_independent_fingerprints_and_month_e
             shuffled.add(&format!("H-{i}"), h.value);
         }
         assert_eq!(
-            shuffled.to_index().unwrap().fingerprint(),
+            shuffled.to_index().fingerprint(),
             fp,
             "{code} fingerprint must ignore order and descriptions"
         );
@@ -323,14 +323,12 @@ fn all_38_oecd_joint_calendar_stress_and_nominal_range_inverse_in_2027() {
         .collect();
     let refs: Vec<&Calendar> = all.iter().collect();
     let combined = Calendar::combine("OECD-38", false, &refs).unwrap();
-    let combined_idx = combined.to_index().unwrap();
+    let combined_idx = combined.to_index();
 
-    let indexes: Vec<CalendarIndex> = all.iter().map(|c| c.to_index().unwrap()).collect();
-    let agg = AggregateCalendar::from_indexes(&indexes).unwrap();
-    let agg_idx = agg.to_index().unwrap();
+    let indexes: Vec<CalendarIndex> = all.iter().map(Calendar::to_index).collect();
+    let agg = CalendarIndex::intersection(&indexes).unwrap();
 
     assert_eq!(combined_idx.fingerprint(), agg.fingerprint());
-    assert_eq!(combined_idx.fingerprint(), agg_idx.fingerprint());
 
     let modes = [
         BusinessDayCalculation::AnyDay,
@@ -373,9 +371,9 @@ fn all_38_oecd_joint_calendar_stress_and_nominal_range_inverse_in_2027() {
     // Verify nominal_range exact inverse correctness on all open dates in 2027 across all 5 modes.
     let mut v = d(2027, 1, 1);
     while v <= d(2027, 12, 31) {
-        if agg_idx.is_business_day(v) {
+        if agg.is_business_day(v) {
             for mode in modes {
-                let range = agg_idx
+                let range = agg
                     .nominal_range(v, mode)
                     .unwrap_or_else(|| panic!("open date {v} missing nominal_range for {mode:?}"));
                 assert!(
@@ -385,7 +383,7 @@ fn all_38_oecd_joint_calendar_stress_and_nominal_range_inverse_in_2027() {
                 let mut u = *range.start();
                 while u <= *range.end() {
                     assert_eq!(
-                        agg_idx.try_get_calculated_business_day(u, mode),
+                        agg.try_get_calculated_business_day(u, mode),
                         Ok(v),
                         "nominal_range({v}, {mode:?}) contains {u}, but calc({u}) != {v}"
                     );
@@ -393,14 +391,14 @@ fn all_38_oecd_joint_calendar_stress_and_nominal_range_inverse_in_2027() {
                 }
                 if let Ok(before) = range.start().yesterday() {
                     assert_ne!(
-                        agg_idx.try_get_calculated_business_day(before, mode),
+                        agg.try_get_calculated_business_day(before, mode),
                         Ok(v),
                         "nominal_range({v}, {mode:?}) left bound too narrow at {before}"
                     );
                 }
                 if let Ok(after) = range.end().tomorrow() {
                     assert_ne!(
-                        agg_idx.try_get_calculated_business_day(after, mode),
+                        agg.try_get_calculated_business_day(after, mode),
                         Ok(v),
                         "nominal_range({v}, {mode:?}) right bound too narrow at {after}"
                     );
@@ -408,7 +406,7 @@ fn all_38_oecd_joint_calendar_stress_and_nominal_range_inverse_in_2027() {
             }
         } else {
             for mode in &modes[1..] {
-                assert_eq!(agg_idx.nominal_range(v, *mode), None);
+                assert_eq!(agg.nominal_range(v, *mode), None);
             }
         }
         v = v.tomorrow().unwrap();

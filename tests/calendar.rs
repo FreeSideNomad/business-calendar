@@ -28,11 +28,11 @@ fn weekends_and_holidays_are_not_business_days() {
 }
 
 #[test]
-fn business_day_adjustments_legacy_and_checked() {
+fn checked_business_day_adjustments() {
     use BusinessDayCalculation::*;
 
     let c = sample_calendar();
-    let idx = c.to_index().expect("valid index");
+    let idx = c.to_index();
     let sat = d(2025, 1, 4);
     let sun = d(2025, 1, 5);
     let open = d(2025, 1, 2);
@@ -51,11 +51,6 @@ fn business_day_adjustments_legacy_and_checked() {
 
     for (input, mode, expected) in cases {
         assert_eq!(
-            c.get_calculated_business_day(input, mode),
-            expected,
-            "legacy {input} under {mode:?}"
-        );
-        assert_eq!(
             c.try_get_calculated_business_day(input, mode),
             Ok(expected),
             "checked calendar {input} under {mode:?}"
@@ -67,8 +62,6 @@ fn business_day_adjustments_legacy_and_checked() {
         );
     }
 
-    assert_eq!(c.get_previous_business_day(sat), d(2025, 1, 3));
-    assert_eq!(c.get_next_business_day(sat), d(2025, 1, 6));
     assert_eq!(c.try_get_previous_business_day(sat), Ok(d(2025, 1, 3)));
     assert_eq!(c.try_get_next_business_day(sat), Ok(d(2025, 1, 6)));
     assert_eq!(idx.try_get_previous_business_day(sat), Ok(d(2025, 1, 3)));
@@ -82,10 +75,6 @@ fn closest_business_day_ties_go_to_the_next_one() {
     let mut c = Calendar::new("tie", false);
     c.add("Wednesday holiday", d(2025, 1, 8)); // Wed between open Tue 7 and Thu 9
     assert_eq!(
-        c.get_calculated_business_day(d(2025, 1, 8), ClosestBusinessDayOrNext),
-        d(2025, 1, 9)
-    );
-    assert_eq!(
         c.try_get_calculated_business_day(d(2025, 1, 8), ClosestBusinessDayOrNext),
         Ok(d(2025, 1, 9))
     );
@@ -94,7 +83,7 @@ fn closest_business_day_ties_go_to_the_next_one() {
     c.add("Tue", d(2025, 1, 14))
         .add("Wed", d(2025, 1, 15))
         .add("Thu", d(2025, 1, 16));
-    let idx = c.to_index().unwrap();
+    let idx = c.to_index();
     assert_eq!(
         idx.try_get_calculated_business_day(d(2025, 1, 14), ClosestBusinessDayOrNext),
         Ok(d(2025, 1, 13))
@@ -117,22 +106,18 @@ fn next_business_day_this_month_or_previous_good_friday_and_month_end() {
     let c = sample_calendar();
     // Friday 31 January 2025 is a holiday and next business day is in February.
     assert_eq!(
-        c.get_calculated_business_day(d(2025, 1, 31), NextBusinessDayThisMonthOrPrevious),
-        d(2025, 1, 30)
-    );
-    assert_eq!(
         c.try_get_calculated_business_day(d(2025, 1, 31), NextBusinessDayThisMonthOrPrevious),
         Ok(d(2025, 1, 30))
     );
     assert_eq!(
-        c.get_calculated_business_day(d(2025, 1, 4), NextBusinessDayThisMonthOrPrevious),
-        d(2025, 1, 6)
+        c.try_get_calculated_business_day(d(2025, 1, 4), NextBusinessDayThisMonthOrPrevious),
+        Ok(d(2025, 1, 6))
     );
 
     // Good Friday Mar 29, 2024: Sat Mar 30, Sun Mar 31, Mon Apr 1 -> rolls back to Thu Mar 28.
     let mut easter_cal = Calendar::new("easter", false);
     easter_cal.add("Good Friday", d(2024, 3, 29));
-    let idx = easter_cal.to_index().unwrap();
+    let idx = easter_cal.to_index();
     assert_eq!(
         easter_cal
             .try_get_calculated_business_day(d(2024, 3, 29), NextBusinessDayThisMonthOrPrevious),
@@ -240,12 +225,12 @@ fn weekend_mask_construction_bits_and_union() {
 }
 
 #[test]
-fn boundary_errors_and_legacy_clamping() {
+fn boundary_errors() {
     use BusinessDayCalculation::*;
 
     let mut min_closed = Calendar::new("min-closed", false).with_weekends(WeekendMask::NONE);
     min_closed.add("Min holiday", Date::MIN);
-    let min_idx = min_closed.to_index().unwrap();
+    let min_idx = min_closed.to_index();
 
     assert_eq!(
         min_closed.try_get_previous_business_day(Date::MIN),
@@ -255,7 +240,6 @@ fn boundary_errors_and_legacy_clamping() {
         min_idx.try_get_previous_business_day(Date::MIN),
         Err(CalendarError::NoPreviousBusinessDay(Date::MIN))
     );
-    assert_eq!(min_closed.get_previous_business_day(Date::MIN), Date::MIN);
     assert_eq!(
         min_closed.try_get_calculated_business_day(Date::MIN, AnyDay),
         Ok(Date::MIN)
@@ -269,7 +253,7 @@ fn boundary_errors_and_legacy_clamping() {
 
     let mut max_closed = Calendar::new("max-closed", false).with_weekends(WeekendMask::NONE);
     max_closed.add("Max holiday", Date::MAX);
-    let max_idx = max_closed.to_index().unwrap();
+    let max_idx = max_closed.to_index();
 
     assert_eq!(
         max_closed.try_get_next_business_day(Date::MAX),
@@ -279,7 +263,6 @@ fn boundary_errors_and_legacy_clamping() {
         max_idx.try_get_next_business_day(Date::MAX),
         Err(CalendarError::NoNextBusinessDay(Date::MAX))
     );
-    assert_eq!(max_closed.get_next_business_day(Date::MAX), Date::MAX);
     assert_eq!(
         max_closed.try_get_calculated_business_day(Date::MAX, AnyDay),
         Ok(Date::MAX)
@@ -295,7 +278,7 @@ fn boundary_errors_and_legacy_clamping() {
     for day in 1..=28 {
         closed_feb.add("closed", d(2026, 2, day));
     }
-    let closed_feb_idx = closed_feb.to_index().unwrap();
+    let closed_feb_idx = closed_feb.to_index();
     for probe in [d(2026, 2, 1), d(2026, 2, 15), d(2026, 2, 28)] {
         assert_eq!(
             closed_feb.try_get_calculated_business_day(probe, NextBusinessDayThisMonthOrPrevious),
@@ -328,7 +311,7 @@ fn index_strict_neighbors_and_nominal_ranges() {
     let mut c = Calendar::new("range-test", false);
     c.add("Wed holiday", d(2026, 1, 7))
         .add("New Year", d(2026, 1, 1));
-    let idx = c.to_index().unwrap();
+    let idx = c.to_index();
 
     // Strict previous_before / next_after vs inclusive try_get_*
     let open_tue = d(2026, 1, 6);
@@ -426,17 +409,17 @@ fn fingerprint_is_order_and_description_independent() {
         .add("NYD", d(2026, 1, 1))
         .add("NYD duplicate", d(2026, 1, 1));
 
-    let fa = a.to_index().unwrap().fingerprint();
-    let fb = b.to_index().unwrap().fingerprint();
+    let fa = a.to_index().fingerprint();
+    let fb = b.to_index().fingerprint();
     assert_ne!(fa, 0);
     assert_eq!(fa, fb);
 
     let mut c = a.clone();
     c.add("Extra", d(2026, 7, 1));
-    assert_ne!(fa, c.to_index().unwrap().fingerprint());
+    assert_ne!(fa, c.to_index().fingerprint());
 
     let d_cal = a.clone().with_weekends(WeekendMask::FRIDAY_SATURDAY);
-    assert_ne!(fa, d_cal.to_index().unwrap().fingerprint());
+    assert_ne!(fa, d_cal.to_index().fingerprint());
 }
 
 #[test]
@@ -496,7 +479,7 @@ fn weekly_vs_dynamic_parity_and_extreme_boundaries() {
         for off in 0..10 {
             cal.add("block", Date::new(2027, 3, 1 + off).unwrap());
         }
-        let weekly = cal.to_index().unwrap();
+        let weekly = cal.to_index();
         let arc_cal: Arc<dyn BusinessDayCalculator> = Arc::new(cal.clone());
         let dynamic = CalendarIndex::from_calculator(arc_cal);
         for probe in 1..=14 {
@@ -515,7 +498,7 @@ fn weekly_vs_dynamic_parity_and_extreme_boundaries() {
     }
 
     // Ancient/negative civil dates and 400-year leap boundaries across Julian/Gregorian transitions.
-    let bc_idx = Calendar::new("bc", false).to_index().unwrap();
+    let bc_idx = Calendar::new("bc", false).to_index();
     for probe in [d(-9999, 1, 2), d(-500, 3, 15), d(-1, 12, 31)] {
         let p = bc_idx.previous_before(probe).unwrap();
         let n = bc_idx.next_after(probe).unwrap();
@@ -523,15 +506,15 @@ fn weekly_vs_dynamic_parity_and_extreme_boundaries() {
         assert!(bc_idx.is_business_day(p) && bc_idx.is_business_day(n));
     }
 
-    // Trait-object `is_business_day` delegation on Calendar, CalendarIndex, and AggregateCalendar.
+    // Trait-object `is_business_day` delegation on Calendar and both CalendarIndex representations.
     fn check_dyn(c: &dyn BusinessDayCalculator, open: Date, closed: Date) {
         assert!(c.is_business_day(open));
         assert!(!c.is_business_day(closed));
     }
     let mut cal = Calendar::new("dyn", false);
     cal.add("H", d(2027, 7, 1));
-    let idx = cal.to_index().unwrap();
-    let agg = business_calendar::AggregateCalendar::new(vec![Arc::new(cal.clone())]).unwrap();
+    let idx = cal.to_index();
+    let agg = CalendarIndex::from_calculators(vec![Arc::new(cal.clone())]).unwrap();
     check_dyn(&cal, d(2027, 7, 2), d(2027, 7, 1));
     check_dyn(&idx, d(2027, 7, 2), d(2027, 7, 1));
     check_dyn(&agg, d(2027, 7, 2), d(2027, 7, 1));

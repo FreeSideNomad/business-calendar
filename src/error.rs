@@ -25,8 +25,6 @@ pub enum CalendarError {
         /// Calendar month (`1..=12`).
         month: i8,
     },
-    /// Civil-date arithmetic exceeded the representable range.
-    DateOutOfRange,
 }
 
 impl fmt::Display for CalendarError {
@@ -44,7 +42,6 @@ impl fmt::Display for CalendarError {
             Self::NoBusinessDayInMonth { year, month } => {
                 write!(f, "no business day in {year:04}-{month:02}")
             }
-            Self::DateOutOfRange => write!(f, "date out of representable range"),
         }
     }
 }
@@ -86,10 +83,6 @@ mod tests {
                     month: 2,
                 },
                 "no business day in 2026-02",
-            ),
-            (
-                CalendarError::DateOutOfRange,
-                "date out of representable range",
             ),
         ];
 

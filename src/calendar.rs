@@ -1,7 +1,5 @@
 //! Concrete holiday calendars with configurable weekend masks.
 
-use std::collections::HashSet;
-
 use jiff::civil::Date;
 
 use crate::calculation::{BusinessDayCalculation, BusinessDayCalculator, calculate_from_neighbors};
@@ -20,67 +18,24 @@ pub struct HolidayDate {
 }
 
 /// A holiday calendar with configurable weekend days.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Calendar {
     /// Calendar name.
     pub name: String,
     /// Whether this calendar is marked as default.
     pub is_default: bool,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "is_standard_weekend")
+    )]
     weekends: WeekendMask,
     holidays: Vec<HolidayDate>,
-    lookup: HashSet<Date>,
 }
-
-impl PartialEq for Calendar {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.is_default == other.is_default
-            && self.weekends == other.weekends
-            && self.holidays == other.holidays
-    }
-}
-
-impl Eq for Calendar {}
 
 #[cfg(feature = "serde")]
-mod serde_calendar {
-    use super::*;
-
-    fn is_standard_weekend(w: &WeekendMask) -> bool {
-        *w == WeekendMask::SATURDAY_SUNDAY
-    }
-
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct CalendarData {
-        name: String,
-        is_default: bool,
-        #[serde(default, skip_serializing_if = "is_standard_weekend")]
-        weekends: WeekendMask,
-        holidays: Vec<HolidayDate>,
-    }
-
-    impl serde::Serialize for Calendar {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            CalendarData {
-                name: self.name.clone(),
-                is_default: self.is_default,
-                weekends: self.weekends,
-                holidays: self.holidays.clone(),
-            }
-            .serialize(serializer)
-        }
-    }
-
-    impl<'de> serde::Deserialize<'de> for Calendar {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let data = CalendarData::deserialize(deserializer)?;
-            let mut cal = Calendar::new(&data.name, data.is_default).with_weekends(data.weekends);
-            for h in data.holidays {
-                cal.add(&h.description, h.value);
-            }
-            Ok(cal)
-        }
-    }
+fn is_standard_weekend(w: &WeekendMask) -> bool {
+    *w == WeekendMask::SATURDAY_SUNDAY
 }
 
 impl Calendar {
@@ -91,7 +46,6 @@ impl Calendar {
             is_default,
             weekends: WeekendMask::SATURDAY_SUNDAY,
             holidays: Vec::new(),
-            lookup: HashSet::new(),
         }
     }
 
@@ -112,7 +66,6 @@ impl Calendar {
             description: description.to_string(),
             value,
         });
-        self.lookup.insert(value);
         self
     }
 
@@ -123,7 +76,7 @@ impl Calendar {
 
     /// Whether `date` is an open business day.
     pub fn is_business_day(&self, date: Date) -> bool {
-        !self.weekends.contains(date.weekday()) && !self.lookup.contains(&date)
+        !self.weekends.contains(date.weekday()) && !self.holidays.iter().any(|h| h.value == date)
     }
 
     /// `date` if open, else the latest preceding business day.
@@ -175,41 +128,8 @@ impl Calendar {
         )
     }
 
-    /// Legacy unfailing preceding business day (saturates at [`Date::MIN`]).
-    ///
-    /// Prefer [`Calendar::try_get_previous_business_day`] in new code.
-    pub fn get_previous_business_day(&self, date: Date) -> Date {
-        self.try_get_previous_business_day(date)
-            .unwrap_or(Date::MIN)
-    }
-
-    /// Legacy unfailing following business day (saturates at [`Date::MAX`]).
-    ///
-    /// Prefer [`Calendar::try_get_next_business_day`] in new code.
-    pub fn get_next_business_day(&self, date: Date) -> Date {
-        self.try_get_next_business_day(date).unwrap_or(Date::MAX)
-    }
-
-    /// Legacy unfailing business-day calculation.
-    ///
-    /// Saturates at [`Date::MIN`] or [`Date::MAX`] at representable boundaries, and falls back
-    /// to `date` when no business day exists in the month or calendar. Prefer
-    /// [`Calendar::try_get_calculated_business_day`] in new code.
-    pub fn get_calculated_business_day(
-        &self,
-        date: Date,
-        calculation: BusinessDayCalculation,
-    ) -> Date {
-        match self.try_get_calculated_business_day(date, calculation) {
-            Ok(d) => d,
-            Err(CalendarError::NoPreviousBusinessDay(_)) => Date::MIN,
-            Err(CalendarError::NoNextBusinessDay(_)) => Date::MAX,
-            Err(_) => date,
-        }
-    }
-
     /// Compile this calendar into an immutable shared [`CalendarIndex`].
-    pub fn to_index(&self) -> Result<CalendarIndex, CalendarError> {
+    pub fn to_index(&self) -> CalendarIndex {
         CalendarIndex::from_calendar(self)
     }
 
@@ -278,7 +198,7 @@ mod tests {
     use jiff::civil::date;
 
     #[test]
-    fn trait_methods_and_legacy_fallbacks_work_at_boundaries() {
+    fn checked_trait_and_calendar_methods_at_boundaries() {
         let mut cal = Calendar::new("edge", false).with_weekends(WeekendMask::NONE);
         cal.add("min", Date::MIN).add("max", Date::MAX);
         for day in 1..=28 {
@@ -303,26 +223,32 @@ mod tests {
             Ok(date(2026, 3, 1))
         );
         assert_eq!(calc.fingerprint(), Some(cal.fingerprint()));
-        assert_eq!(cal.fingerprint(), cal.to_index().unwrap().fingerprint());
+        assert_eq!(cal.fingerprint(), cal.to_index().fingerprint());
         assert_ne!(
             cal.fingerprint(),
             Calendar::new("empty", false).fingerprint()
         );
 
         assert_eq!(
-            cal.get_calculated_business_day(Date::MIN, BusinessDayCalculation::PreviousBusinessDay),
-            Date::MIN
+            cal.try_get_calculated_business_day(
+                Date::MIN,
+                BusinessDayCalculation::PreviousBusinessDay
+            ),
+            Err(CalendarError::NoPreviousBusinessDay(Date::MIN))
         );
         assert_eq!(
-            cal.get_calculated_business_day(Date::MAX, BusinessDayCalculation::NextBusinessDay),
-            Date::MAX
+            cal.try_get_calculated_business_day(Date::MAX, BusinessDayCalculation::NextBusinessDay),
+            Err(CalendarError::NoNextBusinessDay(Date::MAX))
         );
         assert_eq!(
-            cal.get_calculated_business_day(
+            cal.try_get_calculated_business_day(
                 date(2026, 2, 10),
                 BusinessDayCalculation::NextBusinessDayThisMonthOrPrevious
             ),
-            date(2026, 2, 10)
+            Err(CalendarError::NoBusinessDayInMonth {
+                year: 2026,
+                month: 2
+            })
         );
     }
 }

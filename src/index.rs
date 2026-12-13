@@ -57,14 +57,14 @@ impl fmt::Debug for CalendarIndex {
 
 impl CalendarIndex {
     /// Build an index from a concrete [`Calendar`].
-    pub fn from_calendar(calendar: &Calendar) -> Result<Self, CalendarError> {
+    pub fn from_calendar(calendar: &Calendar) -> Self {
         let (weekends, holidays) = normalized_weekly_parts(calendar);
-        Ok(Self::from_weekly_parts(weekends, holidays))
+        Self::from_weekly_parts(weekends, holidays)
     }
 
     /// Wrap a custom [`BusinessDayCalculator`] directly without scanning the date range.
     pub fn from_calculator(calculator: Arc<dyn BusinessDayCalculator>) -> Self {
-        Self::from_calculators(vec![calculator])
+        Self::new_dynamic(vec![calculator])
     }
 
     /// Wrap a closure predicate directly without scanning the date range.
@@ -101,10 +101,23 @@ impl CalendarIndex {
                 } => calculators.extend(inner_calcs.iter().cloned()),
             }
         }
-        Ok(Self::from_calculators(calculators))
+        Ok(Self::new_dynamic(calculators))
     }
 
-    pub(crate) fn from_calculators(calculators: Vec<Arc<dyn BusinessDayCalculator>>) -> Self {
+    /// Intersect custom calculators. A day is open only if every calculator accepts it.
+    ///
+    /// Returns [`CalendarError::EmptyAggregate`] for an empty list. For prebuilt indexes
+    /// use [`Self::intersection`] to merge weekly calendars ahead of time.
+    pub fn from_calculators(
+        calculators: Vec<Arc<dyn BusinessDayCalculator>>,
+    ) -> Result<Self, CalendarError> {
+        if calculators.is_empty() {
+            return Err(CalendarError::EmptyAggregate);
+        }
+        Ok(Self::new_dynamic(calculators))
+    }
+
+    fn new_dynamic(calculators: Vec<Arc<dyn BusinessDayCalculator>>) -> Self {
         let fingerprint = dynamic_fingerprint(&calculators);
         Self {
             inner: Arc::new(IndexData {
@@ -261,14 +274,14 @@ impl CalendarIndex {
                 let start = match self.previous_before(value_date) {
                     Some(p) => {
                         let gap = checked_days_between(p, value_date);
-                        add_days(value_date, -(gap / 2)).ok()?
+                        add_days(value_date, -(gap / 2))?
                     }
                     None => Date::MIN,
                 };
                 let end = match self.next_after(value_date) {
                     Some(n) => {
                         let gap = checked_days_between(value_date, n);
-                        add_days(value_date, (gap - 1) / 2).ok()?
+                        add_days(value_date, (gap - 1) / 2)?
                     }
                     None => Date::MAX,
                 };
@@ -411,10 +424,18 @@ mod tests {
     use jiff::civil::date;
 
     #[test]
+    fn empty_calculators_are_rejected() {
+        assert_eq!(
+            CalendarIndex::from_calculators(vec![]).unwrap_err(),
+            CalendarError::EmptyAggregate
+        );
+    }
+
+    #[test]
     fn debug_trait_impl_and_single_intersection() {
         let mut cal = Calendar::new("dbg", false);
         cal.add("NYD", date(2026, 1, 1));
-        let idx = cal.to_index().unwrap();
+        let idx = cal.to_index();
 
         let dbg = format!("{idx:?}");
         assert!(dbg.contains("CalendarIndex"));
@@ -448,7 +469,7 @@ mod tests {
         cal.add("H1", date(2026, 1, 1))
             .add("H2", date(2026, 1, 2)) // Friday weekend, normalized out
             .add("H3", date(2026, 1, 4));
-        let weekly = cal.to_index().unwrap();
+        let weekly = cal.to_index();
         let pred = CalendarIndex::from_predicate(|d| d.month() != 1 || d.day() != 5);
         assert_ne!(pred.fingerprint(), 0);
 
@@ -464,8 +485,8 @@ mod tests {
         cal_2028.add("H1", date(2028, 1, 5));
         assert_ne!(cal_2027.fingerprint(), cal_2028.fingerprint());
 
-        let agg_k1 = CalendarIndex::from_calculators(vec![Arc::new(cal_2027)]);
-        let agg_k2 = CalendarIndex::from_calculators(vec![Arc::new(cal_2028)]);
+        let agg_k1 = CalendarIndex::from_calculators(vec![Arc::new(cal_2027)]).unwrap();
+        let agg_k2 = CalendarIndex::from_calculators(vec![Arc::new(cal_2028)]).unwrap();
         assert_ne!(agg_k1.fingerprint(), agg_k2.fingerprint());
 
         struct Opaque(i8);
@@ -476,14 +497,13 @@ mod tests {
         }
         let o1: Arc<dyn BusinessDayCalculator> = Arc::new(Opaque(1));
         let o2: Arc<dyn BusinessDayCalculator> = Arc::new(Opaque(2));
-        let d_one = CalendarIndex::from_calculators(vec![o1.clone()]);
-        let d_two = CalendarIndex::from_calculators(vec![o1, o2]);
+        let d_one = CalendarIndex::from_calculators(vec![o1.clone()]).unwrap();
+        let d_two = CalendarIndex::from_calculators(vec![o1, o2]).unwrap();
         assert_ne!(d_one.fingerprint(), d_two.fingerprint());
 
         // Chaining another Weekly index flattens any Dynamic index cleanly.
         let extra =
-            CalendarIndex::from_calendar(Calendar::new("E", false).add("E", date(2026, 1, 7)))
-                .unwrap();
+            CalendarIndex::from_calendar(Calendar::new("E", false).add("E", date(2026, 1, 7)));
         let chained = CalendarIndex::intersection(&[mixed, extra]).unwrap();
         assert!(!chained.is_business_day(date(2026, 1, 5)));
         assert!(!chained.is_business_day(date(2026, 1, 4)));
@@ -502,7 +522,7 @@ mod tests {
             .add("mid2", date(2026, 5, 2))
             .add("mid3", date(2026, 5, 3));
 
-        let idx = cal.to_index().unwrap();
+        let idx = cal.to_index();
         assert_eq!(idx.previous_before(Date::MIN.tomorrow().unwrap()), None);
         assert_eq!(
             idx.previous_before(date(2026, 5, 3)),
@@ -542,12 +562,10 @@ mod tests {
     fn weekly_intersection_rejects_disjoint_weekends() {
         let a = Calendar::new("A", false)
             .with_weekends(WeekendMask::from_bits(0b000_1111).unwrap())
-            .to_index()
-            .unwrap();
+            .to_index();
         let b = Calendar::new("B", false)
             .with_weekends(WeekendMask::from_bits(0b111_0000).unwrap())
-            .to_index()
-            .unwrap();
+            .to_index();
         assert_eq!(
             CalendarIndex::intersection(&[a, b]).unwrap_err(),
             CalendarError::NoBusinessDay

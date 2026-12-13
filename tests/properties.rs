@@ -3,8 +3,7 @@ use std::sync::Arc;
 use business_calendar::jiff::ToSpan;
 use business_calendar::jiff::civil::date;
 use business_calendar::{
-    AggregateCalendar, BusinessDayCalculation, Calendar, CalendarError, CalendarIndex, Date,
-    WeekendMask,
+    BusinessDayCalculation, Calendar, CalendarError, CalendarIndex, Date, WeekendMask,
 };
 use proptest::prelude::*;
 
@@ -66,7 +65,7 @@ proptest! {
         mode in arb_calculation(),
     ) {
         let cal = build_calendar("prop", mask, &holidays);
-        let idx = cal.to_index().unwrap();
+        let idx = cal.to_index();
 
         let prev = cal.try_get_previous_business_day(probe).unwrap();
         let next = cal.try_get_next_business_day(probe).unwrap();
@@ -106,7 +105,7 @@ proptest! {
         mode in arb_calculation(),
     ) {
         let cal = build_calendar("mono", mask, &holidays);
-        let idx = cal.to_index().unwrap();
+        let idx = cal.to_index();
         let (u1, u2) = if d1 <= d2 { (d1, d2) } else { (d2, d1) };
 
         if let (Ok(v1), Ok(v2)) = (
@@ -124,7 +123,7 @@ proptest! {
         mode in arb_calculation(),
     ) {
         let cal = build_calendar("range", mask, &holidays);
-        let idx = cal.to_index().unwrap();
+        let idx = cal.to_index();
 
         // Forward: every calculated Ok(v) must lie inside nominal_range(v, mode).
         let mut u = d(2026, 1, 1);
@@ -200,17 +199,13 @@ proptest! {
                     Calendar::combine("12", false, &[&c1, &c2]),
                     Err(CalendarError::InvalidWeekendMask(0x7f))
                 );
-                let i1 = c1.to_index().unwrap();
-                let i2 = c2.to_index().unwrap();
-                prop_assert_eq!(
-                    AggregateCalendar::from_indexes(&[i1.clone(), i2.clone()]).unwrap_err(),
-                    CalendarError::NoBusinessDay
-                );
+                let i1 = c1.to_index();
+                let i2 = c2.to_index();
                 prop_assert_eq!(
                     CalendarIndex::intersection(&[i1, i2]).unwrap_err(),
                     CalendarError::NoBusinessDay
                 );
-                let agg_disjoint = AggregateCalendar::new(vec![
+                let agg_disjoint = CalendarIndex::from_calculators(vec![
                     Arc::new(c1.clone()),
                     Arc::new(c2.clone()),
                 ])
@@ -223,41 +218,36 @@ proptest! {
             Ok(_) => {
                 let comb12 = Calendar::combine("12", false, &[&c1, &c2]).unwrap();
                 let comb21 = Calendar::combine("21", false, &[&c2, &c1]).unwrap();
-                let idx12 = comb12.to_index().unwrap();
-                let idx21 = comb21.to_index().unwrap();
+                let idx12 = comb12.to_index();
+                let idx21 = comb21.to_index();
 
-                let agg12 = AggregateCalendar::new(vec![
+                let agg12 = CalendarIndex::from_calculators(vec![
                     Arc::new(c1.clone()),
                     Arc::new(c2.clone()),
                 ])
                 .unwrap();
-                let agg21 = AggregateCalendar::new(vec![
+                let agg21 = CalendarIndex::from_calculators(vec![
                     Arc::new(c2.clone()),
                     Arc::new(c1.clone()),
                 ])
                 .unwrap();
-                let i1 = c1.to_index().unwrap();
-                let i2 = c2.to_index().unwrap();
-                let agg_idx = AggregateCalendar::from_indexes(&[i1.clone(), i2.clone()]).unwrap();
+                let i1 = c1.to_index();
+                let i2 = c2.to_index();
                 let inter = CalendarIndex::intersection(&[i1, i2]).unwrap();
 
                 prop_assert_eq!(idx12.fingerprint(), idx21.fingerprint());
                 prop_assert_eq!(agg12.fingerprint(), agg21.fingerprint());
-                prop_assert_eq!(idx12.fingerprint(), agg_idx.fingerprint());
                 prop_assert_eq!(idx12.fingerprint(), inter.fingerprint());
 
                 let expected = comb12.try_get_calculated_business_day(probe, mode);
                 prop_assert_eq!(comb21.try_get_calculated_business_day(probe, mode), expected.clone());
                 prop_assert_eq!(agg12.try_get_calculated_business_day(probe, mode), expected.clone());
-                prop_assert_eq!(agg_idx.try_get_calculated_business_day(probe, mode), expected.clone());
                 prop_assert_eq!(inter.try_get_calculated_business_day(probe, mode), expected);
             }
         }
 
         // Associativity: ((C1 + C2) + C3) == (C1 + (C2 + C3)).
-        if let (Ok(m12), Ok(m23)) = (m1.union(m2), m2.union(m3))
-            && m12.union(m3).is_ok()
-            && m1.union(m23).is_ok()
+        if m1.union(m2).and_then(|m| m.union(m3)).is_ok()
         {
                 let c12 = Calendar::combine("12", false, &[&c1, &c2]).unwrap();
                 let left = Calendar::combine("L", false, &[&c12, &c3]).unwrap();
@@ -266,8 +256,8 @@ proptest! {
                 let right = Calendar::combine("R", false, &[&c1, &c23]).unwrap();
 
                 prop_assert_eq!(
-                    left.to_index().unwrap().fingerprint(),
-                    right.to_index().unwrap().fingerprint()
+                    left.to_index().fingerprint(),
+                    right.to_index().fingerprint()
                 );
             prop_assert_eq!(
                 left.try_get_calculated_business_day(probe, mode),

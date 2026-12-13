@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use business_calendar::jiff::civil::date;
 use business_calendar::{
-    AggregateCalendar, BusinessDayCalculation, BusinessDayCalculator, Calendar, CalendarError,
-    CalendarIndex, Date, Weekday, WeekendMask,
+    BusinessDayCalculation, BusinessDayCalculator, Calendar, CalendarError, CalendarIndex, Date,
+    Weekday, WeekendMask,
 };
 
 fn d(year: i16, month: i8, day: i8) -> Date {
@@ -68,13 +68,9 @@ fn combine_unions_holidays_masks_and_ignores_constituent_is_default() {
 }
 
 #[test]
-fn aggregate_rejects_empty_and_disjoint_calculators() {
+fn empty_inputs_and_disjoint_calculators_report_errors() {
     assert!(matches!(
-        AggregateCalendar::new(vec![]),
-        Err(CalendarError::EmptyAggregate)
-    ));
-    assert!(matches!(
-        AggregateCalendar::from_indexes(&[]),
+        CalendarIndex::from_calculators(vec![]),
         Err(CalendarError::EmptyAggregate)
     ));
     assert!(matches!(
@@ -96,7 +92,8 @@ fn aggregate_rejects_empty_and_disjoint_calculators() {
         }
     }
 
-    let agg_disjoint = AggregateCalendar::new(vec![Arc::new(EvenDays), Arc::new(OddDays)]).unwrap();
+    let agg_disjoint =
+        CalendarIndex::from_calculators(vec![Arc::new(EvenDays), Arc::new(OddDays)]).unwrap();
     assert_eq!(
         agg_disjoint.try_get_calculated_business_day(
             d(2026, 1, 1),
@@ -107,14 +104,6 @@ fn aggregate_rejects_empty_and_disjoint_calculators() {
 
     let even_idx = CalendarIndex::from_predicate(|dt| dt.day() % 2 == 0);
     let odd_idx = CalendarIndex::from_predicate(|dt| dt.day() % 2 != 0);
-    let dyn_agg = AggregateCalendar::from_indexes(&[even_idx.clone(), odd_idx.clone()]).unwrap();
-    assert_eq!(
-        dyn_agg.try_get_calculated_business_day(
-            d(2026, 1, 1),
-            BusinessDayCalculation::ClosestBusinessDayOrNext,
-        ),
-        Err(CalendarError::NoBusinessDay)
-    );
     let inter_dyn = CalendarIndex::intersection(&[even_idx, odd_idx]).unwrap();
     assert_eq!(
         inter_dyn.try_get_calculated_business_day(
@@ -147,7 +136,7 @@ fn joint_calendar_solves_interleaved_gap_where_sequential_adjustment_fails() {
 
     // Joint calendar closes Mon, Tue, Wed -> NextBusinessDay from Mon must be Thu Jan 8!
     let combined = Calendar::combine("A+B", false, &[&a, &b]).unwrap();
-    let agg = AggregateCalendar::new(vec![Arc::new(a), Arc::new(b)]).unwrap();
+    let agg = CalendarIndex::from_calculators(vec![Arc::new(a), Arc::new(b)]).unwrap();
 
     assert_eq!(combined.try_get_next_business_day(mon), Ok(d(2026, 1, 8)));
     assert_eq!(agg.try_get_next_business_day(mon), Ok(d(2026, 1, 8)));
@@ -187,37 +176,26 @@ fn combine_aggregate_and_intersection_agree_across_all_modes() {
     c3.add("Dec25", d(2026, 12, 25)).add("May4", d(2026, 5, 4));
 
     let combined = Calendar::combine("Joint", false, &[&c1, &c2, &c3]).unwrap();
-    let combined_idx = combined.to_index().unwrap();
+    let combined_idx = combined.to_index();
 
-    let agg_new = AggregateCalendar::new(vec![
+    let agg_new = CalendarIndex::from_calculators(vec![
         Arc::new(c1.clone()),
         Arc::new(c2.clone()),
         Arc::new(c3.clone()),
     ])
     .unwrap();
-    let agg_rev = AggregateCalendar::new(vec![
+    let agg_rev = CalendarIndex::from_calculators(vec![
         Arc::new(c3.clone()),
         Arc::new(c1.clone()),
         Arc::new(c2.clone()),
     ])
     .unwrap();
 
-    let indexes = vec![
-        c1.to_index().unwrap(),
-        c2.to_index().unwrap(),
-        c3.to_index().unwrap(),
-    ];
-    let agg_from_indexes = AggregateCalendar::from_indexes(&indexes).unwrap();
+    let indexes = vec![c1.to_index(), c2.to_index(), c3.to_index()];
     let intersected = CalendarIndex::intersection(&indexes).unwrap();
 
     assert_eq!(agg_new.fingerprint(), agg_rev.fingerprint());
-    assert_eq!(combined_idx.fingerprint(), agg_from_indexes.fingerprint());
     assert_eq!(combined_idx.fingerprint(), intersected.fingerprint());
-    assert_eq!(
-        agg_new.to_index().unwrap().fingerprint(),
-        agg_new.fingerprint()
-    );
-
     let modes = [
         BusinessDayCalculation::AnyDay,
         BusinessDayCalculation::PreviousBusinessDay,
@@ -231,7 +209,6 @@ fn combine_aggregate_and_intersection_agree_across_all_modes() {
         let open = combined.is_business_day(cursor);
         assert_eq!(open, combined_idx.is_business_day(cursor));
         assert_eq!(open, agg_new.is_business_day(cursor));
-        assert_eq!(open, agg_from_indexes.is_business_day(cursor));
         assert_eq!(open, intersected.is_business_day(cursor));
 
         assert_eq!(
@@ -252,11 +229,6 @@ fn combine_aggregate_and_intersection_agree_across_all_modes() {
             );
             assert_eq!(
                 agg_new.try_get_calculated_business_day(cursor, mode),
-                expected,
-                "{cursor} {mode:?}"
-            );
-            assert_eq!(
-                agg_from_indexes.try_get_calculated_business_day(cursor, mode),
                 expected,
                 "{cursor} {mode:?}"
             );
@@ -286,7 +258,8 @@ fn aggregate_supports_heterogeneous_calculators_and_send_sync() {
     let idx = CalendarIndex::from_predicate(|dt| dt.month() != 8 || dt.day() != 10);
 
     let agg =
-        AggregateCalendar::new(vec![Arc::new(cal), Arc::new(idx), Arc::new(ExcludeDay15)]).unwrap();
+        CalendarIndex::from_calculators(vec![Arc::new(cal), Arc::new(idx), Arc::new(ExcludeDay15)])
+            .unwrap();
     assert_send_sync_debug(&agg);
 
     assert!(!agg.is_business_day(d(2026, 4, 15)));
@@ -296,7 +269,7 @@ fn aggregate_supports_heterogeneous_calculators_and_send_sync() {
     // Exercise Dynamic + Weekly-with-holidays & custom-weekend intersection directly.
     let mut il = Calendar::new("IL", false).with_weekends(WeekendMask::FRIDAY_SATURDAY);
     il.add("Passover", d(2026, 4, 2));
-    let il_idx = il.to_index().unwrap();
+    let il_idx = il.to_index();
     let mixed = CalendarIndex::intersection(&[
         CalendarIndex::from_predicate(|dt| dt.month() != 8 || dt.day() != 10),
         il_idx,
