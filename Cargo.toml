@@ -1,0 +1,34 @@
+[package]
+name = "business-calendar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Business-day calendars, holiday sets, aggregate calendars, and financial date adjustment"
+license = "MIT"
+repository = "https://github.com/FreeSideNomad/business-calendar"
+readme = "README.md"
+keywords = ["calendar", "business-day", "holidays", "settlement", "finance"]
+categories = ["date-and-time", "finance"]
+exclude = [".github/", ".cargo/", "deny.toml", "mutants.out*"]
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+
+[features]
+default = []
+serde = ["dep:serde", "jiff/serde"]
+
+[dependencies]
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+proptest = "1.11.0"
+serde_json = "1"
+
+[profile.mutants]
+inherits = "test"
+opt-level = 3
+debug = false
+incremental = true
