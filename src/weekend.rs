@@ -65,11 +65,6 @@ impl WeekendMask {
         (self.0 & (1 << weekday_bit(weekday))) != 0
     }
 
-    /// Whether the zero-based weekday index (`0 = Monday .. 6 = Sunday`) is part of this mask.
-    pub(crate) const fn contains_index(self, weekday_idx: u8) -> bool {
-        (self.0 & (1 << weekday_idx)) != 0
-    }
-
     /// Combine two weekend masks, rejecting the all-closed `0x7f` mask.
     pub const fn union(self, other: Self) -> Result<Self, CalendarError> {
         Self::from_bits(self.0 | other.0)

@@ -3,7 +3,6 @@
 use jiff::civil::Date;
 
 use crate::error::CalendarError;
-use crate::index::CalendarIndex;
 
 /// How a non-business date is moved to a business day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -23,11 +22,13 @@ pub enum BusinessDayCalculation {
     NextBusinessDayThisMonthOrPrevious,
 }
 
-/// Trait for calendar predicates supporting checked adjustment and index compilation.
+/// Trait for calendar predicates supporting checked business-day adjustment.
 ///
 /// Only [`BusinessDayCalculator::is_business_day`] is required from implementers. The remaining
-/// methods have default implementations using checked civil-date stepping and full-domain
-/// predicate sampling.
+/// methods have default implementations using checked civil-date stepping. Implementers should
+/// represent pure/deterministic business-day rules and may optionally override
+/// [`BusinessDayCalculator::fingerprint`] so [`CalendarIndex`](crate::CalendarIndex) can detect
+/// definition changes across serialised reloads.
 pub trait BusinessDayCalculator: Send + Sync {
     /// Whether `date` is an open business day.
     fn is_business_day(&self, date: Date) -> bool;
@@ -81,9 +82,9 @@ pub trait BusinessDayCalculator: Send + Sync {
         )
     }
 
-    /// Compile this calculator into an immutable shared [`CalendarIndex`].
-    fn to_index(&self) -> Result<CalendarIndex, CalendarError> {
-        CalendarIndex::from_predicate(|d| self.is_business_day(d))
+    /// Optional deterministic availability fingerprint (`None` for opaque predicates).
+    fn fingerprint(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -114,8 +115,8 @@ where
         BusinessDayCalculation::ClosestBusinessDayOrNext => {
             match (get_prev_strict(), get_next_strict()) {
                 (Some(prev), Some(next)) => {
-                    let dp = checked_days_between(prev, date)?;
-                    let dn = checked_days_between(date, next)?;
+                    let dp = checked_days_between(prev, date);
+                    let dn = checked_days_between(date, next);
                     if dp < dn { Ok(prev) } else { Ok(next) }
                 }
                 (Some(prev), None) => Ok(prev),
@@ -144,21 +145,8 @@ where
     }
 }
 
-/// Unix-epoch day number for `-9999-01-01` (`Date::MIN`).
-pub(crate) const MIN_UNIX_DAY: i64 = days_from_civil(-9999, 1, 1);
-
-/// Unix-epoch day number for `9999-12-31` (`Date::MAX`).
-pub(crate) const MAX_UNIX_DAY: i64 = days_from_civil(9999, 12, 31);
-
-/// Total number of representable civil dates in `Date::MIN..=Date::MAX`.
-pub(crate) const TOTAL_DAYS: usize = (MAX_UNIX_DAY - MIN_UNIX_DAY + 1) as usize;
-
-/// Zero-based weekday index (`0 = Monday .. 6 = Sunday`) of `Date::MIN`.
-///
-/// Unix day `0` (`1970-01-01`) is Thursday (`3`).
-pub(crate) const MIN_WEEKDAY_IDX: u8 = ((MIN_UNIX_DAY + 3).rem_euclid(7)) as u8;
-
 /// Closed-form proleptic Gregorian day count relative to `1970-01-01`.
+#[inline]
 pub(crate) const fn days_from_civil(year: i16, month: i8, day: i8) -> i64 {
     let y = year as i64 - if month <= 2 { 1 } else { 0 };
     let m = month as i64;
@@ -170,56 +158,21 @@ pub(crate) const fn days_from_civil(year: i16, month: i8, day: i8) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Inverse of [`days_from_civil`] returning `(year, month, day)`.
-pub(crate) const fn civil_from_days(z: i64) -> (i16, i8, i8) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year as i16, m as i8, d as i8)
-}
-
-/// Ordinal offset from `Date::MIN` (`0..TOTAL_DAYS`).
+/// Signed number of days `to - from`.
 #[inline]
-pub(crate) fn date_to_ordinal(date: Date) -> u32 {
-    let unix = days_from_civil(date.year(), date.month(), date.day());
-    (unix - MIN_UNIX_DAY) as u32
-}
-
-/// Convert a valid ordinal (`0..TOTAL_DAYS`) back into a [`Date`].
-///
-/// Uses [`Date::new`] and panics only if called with an out-of-range internal ordinal.
-#[inline]
-pub(crate) fn ordinal_to_date(ordinal: u32) -> Date {
-    debug_assert!((ordinal as usize) < TOTAL_DAYS);
-    let unix = MIN_UNIX_DAY + i64::from(ordinal);
-    let (year, month, day) = civil_from_days(unix);
-    Date::new(year, month, day).expect("ordinal within Date::MIN..=Date::MAX is valid")
-}
-
-/// Checked signed number of days `to - from`.
-#[inline]
-pub(crate) fn checked_days_between(from: Date, to: Date) -> Result<i64, CalendarError> {
-    let a = days_from_civil(from.year(), from.month(), from.day());
-    let b = days_from_civil(to.year(), to.month(), to.day());
-    b.checked_sub(a).ok_or(CalendarError::DateOutOfRange)
+pub(crate) fn checked_days_between(from: Date, to: Date) -> i64 {
+    days_from_civil(to.year(), to.month(), to.day())
+        - days_from_civil(from.year(), from.month(), from.day())
 }
 
 /// Checked addition of `days` to `date`, returning [`CalendarError::DateOutOfRange`] on overflow.
 #[inline]
 pub(crate) fn add_days(date: Date, days: i64) -> Result<Date, CalendarError> {
-    let ord = i64::from(date_to_ordinal(date));
-    let target = ord.checked_add(days).ok_or(CalendarError::DateOutOfRange)?;
-    if target < 0 || target >= TOTAL_DAYS as i64 {
-        return Err(CalendarError::DateOutOfRange);
-    }
-    Ok(ordinal_to_date(target as u32))
+    let span = jiff::Span::new()
+        .try_days(days)
+        .map_err(|_| CalendarError::DateOutOfRange)?;
+    date.checked_add(span)
+        .map_err(|_| CalendarError::DateOutOfRange)
 }
 
 #[cfg(test)]
@@ -245,6 +198,7 @@ mod tests {
             open_to: date(2026, 2, 10),
         };
         let trait_obj: &dyn BusinessDayCalculator = &calc;
+        assert_eq!(trait_obj.fingerprint(), None);
 
         assert_eq!(
             trait_obj
@@ -307,12 +261,15 @@ mod tests {
     }
 
     #[test]
-    fn civil_ordinal_and_checked_arithmetic_boundaries() {
-        assert_eq!(date_to_ordinal(Date::MIN), 0);
-        assert_eq!(ordinal_to_date(0), Date::MIN);
-        assert_eq!(date_to_ordinal(Date::MAX) as usize, TOTAL_DAYS - 1);
-        assert_eq!(ordinal_to_date((TOTAL_DAYS - 1) as u32), Date::MAX);
+    fn checked_date_arithmetic_boundaries() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(days_from_civil(2000, 2, 29), 11_016);
+        assert_eq!(days_from_civil(-1, 12, 31), -719_529);
 
+        let span_days = checked_days_between(Date::MIN, Date::MAX);
+        assert_eq!(add_days(Date::MIN, span_days), Ok(Date::MAX));
+        assert_eq!(add_days(Date::MAX, -span_days), Ok(Date::MIN));
         assert_eq!(add_days(date(-9999, 1, 2), -1), Ok(Date::MIN));
         assert_eq!(add_days(Date::MIN, -1), Err(CalendarError::DateOutOfRange));
         assert_eq!(add_days(Date::MAX, 1), Err(CalendarError::DateOutOfRange));
@@ -321,9 +278,5 @@ mod tests {
             Err(CalendarError::DateOutOfRange)
         );
         assert_eq!(add_days(date(2026, 1, 1), 31), Ok(date(2026, 2, 1)));
-        // 400-year Gregorian era boundary (`doe = 146_096`) round-trips cleanly.
-        for leap in [date(2000, 2, 29), date(2000, 3, 1), date(2400, 2, 29)] {
-            assert_eq!(ordinal_to_date(date_to_ordinal(leap)), leap);
-        }
     }
 }

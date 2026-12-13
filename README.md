@@ -18,7 +18,7 @@ Business-day calendars, custom weekend masks, joint aggregate calendars (e.g. US
 - **Joint & aggregate calendars:**
   - `Calendar::combine` materialises multiple `Calendar` values into one serialisable joint calendar (holiday union + bitwise OR of weekend masks).
   - `AggregateCalendar` intersects arbitrary `Arc<dyn BusinessDayCalculator>` implementations and indexes (joint open day iff open in all constituent calendars).
-- **Compiled immutable `CalendarIndex`:** Fast `Weekly` and grouped `Bitmap` representations providing bounded adjacent-day lookups (`previous_before`, `next_after`), exact inverse nominal-date ranges (`nominal_range`), and order/description-independent `fingerprint()` hashes.
+- **`CalendarIndex` (normalized weekly sets + direct calculator references):** Normalizes concrete `Calendar` definitions into deduplicated `(WeekendMask, sorted non-weekend holidays)` for order-independent `fingerprint()` hashes and merged intersections, wraps custom `BusinessDayCalculator` / predicate implementations directly by reference without scanning `Date::MIN..=Date::MAX`, and provides exact inverse nominal-date ranges (`nominal_range`).
 - **Checked arithmetic & optional Serde:** All `try_get_*` APIs and index builders return structured `CalendarError` variants (`InvalidWeekendMask`, `EmptyAggregate`, `NoBusinessDay`, `NoPreviousBusinessDay`, `NoNextBusinessDay`, `NoBusinessDayInMonth`, `DateOutOfRange`). Optional `serde` feature (`jiff/serde` + `serde`).
 
 ## Usage

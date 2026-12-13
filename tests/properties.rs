@@ -200,12 +200,24 @@ proptest! {
                     Calendar::combine("12", false, &[&c1, &c2]),
                     Err(CalendarError::InvalidWeekendMask(0x7f))
                 );
-                let agg_err = AggregateCalendar::new(vec![
+                let i1 = c1.to_index().unwrap();
+                let i2 = c2.to_index().unwrap();
+                prop_assert_eq!(
+                    AggregateCalendar::from_indexes(&[i1.clone(), i2.clone()]).unwrap_err(),
+                    CalendarError::NoBusinessDay
+                );
+                prop_assert_eq!(
+                    CalendarIndex::intersection(&[i1, i2]).unwrap_err(),
+                    CalendarError::NoBusinessDay
+                );
+                let agg_disjoint = AggregateCalendar::new(vec![
                     Arc::new(c1.clone()),
                     Arc::new(c2.clone()),
                 ])
-                .unwrap_err();
-                prop_assert_eq!(agg_err, CalendarError::NoBusinessDay);
+                .unwrap();
+                for off in 0..7i64 {
+                    prop_assert!(!agg_disjoint.is_business_day(probe.checked_add(off.days()).unwrap()));
+                }
             }
             Err(e) => prop_assert!(false, "unexpected union err: {:?}", e),
             Ok(_) => {
@@ -219,13 +231,18 @@ proptest! {
                     Arc::new(c2.clone()),
                 ])
                 .unwrap();
+                let agg21 = AggregateCalendar::new(vec![
+                    Arc::new(c2.clone()),
+                    Arc::new(c1.clone()),
+                ])
+                .unwrap();
                 let i1 = c1.to_index().unwrap();
                 let i2 = c2.to_index().unwrap();
                 let agg_idx = AggregateCalendar::from_indexes(&[i1.clone(), i2.clone()]).unwrap();
                 let inter = CalendarIndex::intersection(&[i1, i2]).unwrap();
 
                 prop_assert_eq!(idx12.fingerprint(), idx21.fingerprint());
-                prop_assert_eq!(idx12.fingerprint(), agg12.fingerprint());
+                prop_assert_eq!(agg12.fingerprint(), agg21.fingerprint());
                 prop_assert_eq!(idx12.fingerprint(), agg_idx.fingerprint());
                 prop_assert_eq!(idx12.fingerprint(), inter.fingerprint());
 

@@ -6,18 +6,8 @@ minimum_test_timeout = 10
 exclude_re = [
     # WeekendMask::SATURDAY_SUNDAY and FRIDAY_SATURDAY combine disjoint weekday bits; `|` and `^` agree.
     'weekend\.rs:(36|38):.*replace \| with \^',
-    # intersect_weekly Vec::with_capacity hint is non-semantic capacity preallocation.
-    'index\.rs:163:.*replace \+= with \*= in CalendarIndex::intersect_weekly',
-    # Internal fingerprint mixing/hashing functions are permutation/mixing
-    # constants tested for equality across tiers and non-collision rather than exact values.
-    'index\.rs:.* in (splitmix64|mix_word|finalize_fingerprint)',
-    # days_from_civil constant overflow blows up TOTAL_DAYS and hangs from_predicate allocation/looping.
-    'calculation\.rs:170:.*replace \+ with \* in days_from_civil',
-    # step_forward_past_weekends `< TOTAL_DAYS` -> `<=` is equivalent because the subsequent
-    # `if (ord as usize) < TOTAL_DAYS` check still returns None when ord >= TOTAL_DAYS.
-    'index\.rs:612:.*replace < with <= in step_forward_past_weekends',
-    # Binary-search convergence/midpoint arithmetic and loop counter mutations cause infinite loops.
-    'index\.rs:(397|435):.*replace < with (==|<=)',
-    'index\.rs:(398|402|436|440):.* in WeeklyIndex::(previous_before|next_after)',
-    'index\.rs:6(05|13):.*replace (-= with /=|\+= with \*=) in step_(back|forward)_past_weekends',
+    # CalendarIndex::intersect_weekly Vec::with_capacity capacity hint is non-semantic preallocation.
+    'index\.rs:129:.*replace \+= with \*= in CalendarIndex::intersect_weekly',
+    # FNV-1a mix/padding internals are pure hashing constants tested for order independence & collisions.
+    'index\.rs:.* in Fnv1a::',
 ]

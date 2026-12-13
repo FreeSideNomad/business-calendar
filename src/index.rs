@@ -1,31 +1,24 @@
-//! Two-tier immutable availability index with O(1)/O(log H) lookups and inverse ranges.
+//! Immutable calendar availability index with fast intersections, neighbors, and inverse ranges.
 
 use std::fmt;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use jiff::civil::Date;
 
 use crate::calculation::{
-    BusinessDayCalculation, BusinessDayCalculator, MIN_WEEKDAY_IDX, TOTAL_DAYS, add_days,
-    calculate_from_neighbors, checked_days_between, date_to_ordinal, ordinal_to_date,
+    BusinessDayCalculation, BusinessDayCalculator, add_days, calculate_from_neighbors,
+    checked_days_between,
 };
 use crate::calendar::Calendar;
 use crate::error::CalendarError;
 use crate::weekend::WeekendMask;
 
-const NUM_WORDS: usize = TOTAL_DAYS.div_ceil(64);
-const NUM_GROUPS: usize = NUM_WORDS.div_ceil(64);
-const _: () = assert!(TOTAL_DAYS % 64 != 0);
-const LAST_WORD_MASK: u64 = (1u64 << (TOTAL_DAYS % 64)) - 1;
-
-/// Immutable compiled calendar availability index with fast neighbor lookups and inverse ranges.
+/// Immutable compiled calendar availability wrapper with inverse ranges and intersections.
 ///
-/// Weekly calendars compile into a compact `(WeekendMask, sorted non-weekend holidays)` tier
-/// in microseconds without materialising a full-domain bitmap. Arbitrary closures via
-/// [`CalendarIndex::from_predicate`] compile into a 64-word-grouped availability bitmap across
-/// `Date::MIN..=Date::MAX` (~7.3M dates, ~0.9 MiB) with bounded O(1) adjacent business-day
-/// lookup regardless of closure run length.
+/// Weekly [`Calendar`] values normalize into `(WeekendMask, sorted non-weekend holidays)` for fast
+/// set intersections and duplicate-free hashing. Custom [`BusinessDayCalculator`] implementations and
+/// closures are wrapped directly by reference without scanning `Date::MIN..=Date::MAX`.
 #[derive(Clone)]
 pub struct CalendarIndex {
     inner: Arc<IndexData>,
@@ -37,21 +30,21 @@ struct IndexData {
 }
 
 enum IndexKind {
-    Weekly(WeeklyIndex),
-    Bitmap(BitmapIndex),
+    Weekly {
+        weekends: WeekendMask,
+        holidays: Vec<Date>,
+    },
+    Dynamic {
+        calculators: Vec<Arc<dyn BusinessDayCalculator>>,
+    },
 }
 
-struct WeeklyIndex {
-    weekends: WeekendMask,
-    /// Strictly sorted, deduplicated holidays that fall on non-weekend days.
-    holidays: Vec<Date>,
-}
+struct PredicateCalculator<F>(F);
 
-struct BitmapIndex {
-    words: Vec<u64>,
-    summaries: Vec<u64>,
-    prev_group: Vec<u32>,
-    next_group: Vec<u32>,
+impl<F: Fn(Date) -> bool + Send + Sync> BusinessDayCalculator for PredicateCalculator<F> {
+    fn is_business_day(&self, date: Date) -> bool {
+        (self.0)(date)
+    }
 }
 
 impl fmt::Debug for CalendarIndex {
@@ -65,42 +58,24 @@ impl fmt::Debug for CalendarIndex {
 impl CalendarIndex {
     /// Build an index from a concrete [`Calendar`].
     pub fn from_calendar(calendar: &Calendar) -> Result<Self, CalendarError> {
-        let weekends = calendar.weekends();
-        let mut holidays: Vec<Date> = calendar
-            .holidays()
-            .iter()
-            .map(|h| h.value)
-            .filter(|&d| !weekends.contains(d.weekday()))
-            .collect();
-        holidays.sort_unstable();
-        holidays.dedup();
-        Self::from_weekly_parts(weekends, holidays)
+        let (weekends, holidays) = normalized_weekly_parts(calendar);
+        Ok(Self::from_weekly_parts(weekends, holidays))
     }
 
-    /// Build an index by sampling a predicate across all representable civil dates.
-    ///
-    /// Note that this evaluates `predicate` once for every date in `Date::MIN..=Date::MAX`
-    /// (~7.3 million dates). Concrete [`Calendar`] values should use
-    /// [`CalendarIndex::from_calendar`] or [`Calendar::to_index`] instead.
-    pub fn from_predicate(predicate: impl Fn(Date) -> bool) -> Result<Self, CalendarError> {
-        let mut words = vec![0u64; NUM_WORDS];
-        let mut cur = Date::MIN;
-        let mut ord = 0usize;
-        loop {
-            if predicate(cur) {
-                words[ord / 64] |= 1u64 << (ord % 64);
-            }
-            ord += 1;
-            match cur.tomorrow() {
-                Ok(next) => cur = next,
-                Err(_) => break,
-            }
-        }
-        debug_assert_eq!(ord, TOTAL_DAYS);
-        Self::from_bitmap_words(words)
+    /// Wrap a custom [`BusinessDayCalculator`] directly without scanning the date range.
+    pub fn from_calculator(calculator: Arc<dyn BusinessDayCalculator>) -> Self {
+        Self::from_calculators(vec![calculator])
     }
 
-    /// Build a joint index representing the intersection of constituent indexes.
+    /// Wrap a closure predicate directly without scanning the date range.
+    pub fn from_predicate<F>(predicate: F) -> Self
+    where
+        F: Fn(Date) -> bool + Send + Sync + 'static,
+    {
+        Self::from_calculator(Arc::new(PredicateCalculator(predicate)))
+    }
+
+    /// Build a joint index whose business days are open in every constituent index.
     pub fn intersection(indexes: &[Self]) -> Result<Self, CalendarError> {
         if indexes.is_empty() {
             return Err(CalendarError::EmptyAggregate);
@@ -111,65 +86,55 @@ impl CalendarIndex {
 
         if indexes
             .iter()
-            .all(|idx| matches!(idx.inner.kind, IndexKind::Weekly(_)))
+            .all(|idx| matches!(idx.inner.kind, IndexKind::Weekly { .. }))
         {
             return Self::intersect_weekly(indexes);
         }
 
-        // At least one Bitmap index: start from the first Bitmap and intersect the rest in place.
-        let mut bitmap_iter = indexes.iter().filter_map(|idx| match &idx.inner.kind {
-            IndexKind::Bitmap(b) => Some(b),
-            IndexKind::Weekly(_) => None,
-        });
-        let first_bitmap = bitmap_iter.next().expect("at least one bitmap index");
-        let mut words = first_bitmap.words.clone();
-
-        for other in bitmap_iter {
-            for (dst, &src) in words.iter_mut().zip(&other.words) {
-                *dst &= src;
-            }
-        }
-
-        let mut combined_weekends = WeekendMask::NONE;
+        let mut calculators: Vec<Arc<dyn BusinessDayCalculator>> =
+            Vec::with_capacity(indexes.len());
         for idx in indexes {
-            if let IndexKind::Weekly(w) = &idx.inner.kind {
-                combined_weekends = combined_weekends
-                    .union(w.weekends)
-                    .map_err(|_| CalendarError::NoBusinessDay)?;
-                for &h in &w.holidays {
-                    let ord = date_to_ordinal(h) as usize;
-                    words[ord / 64] &= !(1u64 << (ord % 64));
-                }
+            match &idx.inner.kind {
+                IndexKind::Weekly { .. } => calculators.push(Arc::new(idx.clone())),
+                IndexKind::Dynamic {
+                    calculators: inner_calcs,
+                } => calculators.extend(inner_calcs.iter().cloned()),
             }
         }
-        if combined_weekends != WeekendMask::NONE {
-            let patterns = weekly_patterns(combined_weekends);
-            for (i, word) in words.iter_mut().enumerate() {
-                *word &= patterns[i % 7];
-            }
-        }
+        Ok(Self::from_calculators(calculators))
+    }
 
-        Self::from_bitmap_words(words)
+    pub(crate) fn from_calculators(calculators: Vec<Arc<dyn BusinessDayCalculator>>) -> Self {
+        let fingerprint = dynamic_fingerprint(&calculators);
+        Self {
+            inner: Arc::new(IndexData {
+                kind: IndexKind::Dynamic { calculators },
+                fingerprint,
+            }),
+        }
     }
 
     fn intersect_weekly(indexes: &[Self]) -> Result<Self, CalendarError> {
         let mut weekends = WeekendMask::NONE;
         let mut total_holidays = 0usize;
         for idx in indexes {
-            if let IndexKind::Weekly(w) = &idx.inner.kind {
+            if let IndexKind::Weekly {
+                weekends: w,
+                holidays: h,
+            } = &idx.inner.kind
+            {
                 weekends = weekends
-                    .union(w.weekends)
+                    .union(*w)
                     .map_err(|_| CalendarError::NoBusinessDay)?;
-                total_holidays += w.holidays.len();
+                total_holidays += h.len();
             }
         }
 
         let mut holidays = Vec::with_capacity(total_holidays);
         for idx in indexes {
-            if let IndexKind::Weekly(w) = &idx.inner.kind {
+            if let IndexKind::Weekly { holidays: h, .. } = &idx.inner.kind {
                 holidays.extend(
-                    w.holidays
-                        .iter()
+                    h.iter()
                         .copied()
                         .filter(|&d| !weekends.contains(d.weekday())),
                 );
@@ -177,58 +142,48 @@ impl CalendarIndex {
         }
         holidays.sort_unstable();
         holidays.dedup();
-        Self::from_weekly_parts(weekends, holidays)
+        Ok(Self::from_weekly_parts(weekends, holidays))
     }
 
-    fn from_weekly_parts(
-        weekends: WeekendMask,
-        holidays: Vec<Date>,
-    ) -> Result<Self, CalendarError> {
-        let total_open_weekdays = open_rank(TOTAL_DAYS as u32, weekends);
-        if holidays.len() as u64 == u64::from(total_open_weekdays) {
-            return Err(CalendarError::NoBusinessDay);
-        }
+    fn from_weekly_parts(weekends: WeekendMask, holidays: Vec<Date>) -> Self {
         let fingerprint = weekly_fingerprint(weekends, &holidays);
-        Ok(Self {
+        Self {
             inner: Arc::new(IndexData {
-                kind: IndexKind::Weekly(WeeklyIndex { weekends, holidays }),
+                kind: IndexKind::Weekly { weekends, holidays },
                 fingerprint,
             }),
-        })
-    }
-
-    fn from_bitmap_words(words: Vec<u64>) -> Result<Self, CalendarError> {
-        let (bitmap, fingerprint) = BitmapIndex::from_words(words)?;
-        Ok(Self {
-            inner: Arc::new(IndexData {
-                kind: IndexKind::Bitmap(bitmap),
-                fingerprint,
-            }),
-        })
+        }
     }
 
     /// Whether `date` is an open business day.
     pub fn is_business_day(&self, date: Date) -> bool {
         match &self.inner.kind {
-            IndexKind::Weekly(w) => w.is_business_day(date),
-            IndexKind::Bitmap(b) => b.is_business_day(date),
+            IndexKind::Weekly { weekends, holidays } => {
+                !weekends.contains(date.weekday())
+                    && (holidays.is_empty() || holidays.binary_search(&date).is_err())
+            }
+            IndexKind::Dynamic { calculators } => {
+                calculators.iter().all(|c| c.is_business_day(date))
+            }
         }
     }
 
     /// Greatest business day strictly before `date`.
     pub fn previous_before(&self, date: Date) -> Option<Date> {
-        match &self.inner.kind {
-            IndexKind::Weekly(w) => w.previous_before(date),
-            IndexKind::Bitmap(b) => b.previous_before(date),
+        let mut cur = date.yesterday().ok()?;
+        while !self.is_business_day(cur) {
+            cur = cur.yesterday().ok()?;
         }
+        Some(cur)
     }
 
     /// Smallest business day strictly after `date`.
     pub fn next_after(&self, date: Date) -> Option<Date> {
-        match &self.inner.kind {
-            IndexKind::Weekly(w) => w.next_after(date),
-            IndexKind::Bitmap(b) => b.next_after(date),
+        let mut cur = date.tomorrow().ok()?;
+        while !self.is_business_day(cur) {
+            cur = cur.tomorrow().ok()?;
         }
+        Some(cur)
     }
 
     /// `date` if open, else the latest preceding business day.
@@ -305,14 +260,14 @@ impl CalendarIndex {
             BusinessDayCalculation::ClosestBusinessDayOrNext => {
                 let start = match self.previous_before(value_date) {
                     Some(p) => {
-                        let gap = checked_days_between(p, value_date).ok()?;
+                        let gap = checked_days_between(p, value_date);
                         add_days(value_date, -(gap / 2)).ok()?
                     }
                     None => Date::MIN,
                 };
                 let end = match self.next_after(value_date) {
                     Some(n) => {
-                        let gap = checked_days_between(value_date, n).ok()?;
+                        let gap = checked_days_between(value_date, n);
                         add_days(value_date, (gap - 1) / 2).ok()?
                     }
                     None => Date::MAX,
@@ -364,366 +319,89 @@ impl BusinessDayCalculator for CalendarIndex {
         CalendarIndex::try_get_calculated_business_day(self, date, calculation)
     }
 
-    fn to_index(&self) -> Result<CalendarIndex, CalendarError> {
-        Ok(self.clone())
+    fn fingerprint(&self) -> Option<u64> {
+        Some(CalendarIndex::fingerprint(self))
     }
 }
 
-impl WeeklyIndex {
-    fn is_business_day(&self, date: Date) -> bool {
-        !self.weekends.contains(date.weekday())
-            && (self.holidays.is_empty() || self.holidays.binary_search(&date).is_err())
-    }
-
-    fn previous_before(&self, date: Date) -> Option<Date> {
-        let ord = date_to_ordinal(date);
-        if ord == 0 {
-            return None;
-        }
-        let cur_ord = step_back_past_weekends(ord - 1, self.weekends)?;
-        let cur_date = ordinal_to_date(cur_ord);
-        if self.holidays.is_empty() {
-            return Some(cur_date);
-        }
-
-        match self.holidays.binary_search(&cur_date) {
-            Err(_) => Some(cur_date),
-            Ok(hi) => {
-                // Every holiday in a contiguous closed non-weekend run shares the same
-                // `open_rank(holiday) - index`. Binary search for the run's start.
-                let target = open_rank(cur_ord, self.weekends) - hi as u32;
-                let mut left = 0usize;
-                let mut right = hi;
-                while left < right {
-                    let mid = left + (right - left) / 2;
-                    let mid_key =
-                        open_rank(date_to_ordinal(self.holidays[mid]), self.weekends) - mid as u32;
-                    if mid_key < target {
-                        left = mid + 1;
-                    } else {
-                        right = mid;
-                    }
-                }
-                let block_start_ord = date_to_ordinal(self.holidays[left]);
-                if block_start_ord == 0 {
-                    return None;
-                }
-                let cand_ord = step_back_past_weekends(block_start_ord - 1, self.weekends)?;
-                Some(ordinal_to_date(cand_ord))
-            }
-        }
-    }
-
-    fn next_after(&self, date: Date) -> Option<Date> {
-        let ord = date_to_ordinal(date);
-        let next_ord = ord + 1;
-        if next_ord as usize >= TOTAL_DAYS {
-            return None;
-        }
-        let cur_ord = step_forward_past_weekends(next_ord, self.weekends)?;
-        let cur_date = ordinal_to_date(cur_ord);
-        if self.holidays.is_empty() {
-            return Some(cur_date);
-        }
-
-        match self.holidays.binary_search(&cur_date) {
-            Err(_) => Some(cur_date),
-            Ok(lo) => {
-                let target = open_rank(cur_ord, self.weekends) - lo as u32;
-                let mut left = lo;
-                let mut right = self.holidays.len() - 1;
-                while left < right {
-                    let mid = left + (right - left).div_ceil(2);
-                    let mid_key =
-                        open_rank(date_to_ordinal(self.holidays[mid]), self.weekends) - mid as u32;
-                    if mid_key > target {
-                        right = mid - 1;
-                    } else {
-                        left = mid;
-                    }
-                }
-                let block_end_ord = date_to_ordinal(self.holidays[left]);
-                let cand_ord = step_forward_past_weekends(block_end_ord + 1, self.weekends)?;
-                Some(ordinal_to_date(cand_ord))
-            }
-        }
-    }
+fn normalized_weekly_parts(calendar: &Calendar) -> (WeekendMask, Vec<Date>) {
+    let weekends = calendar.weekends();
+    let mut holidays: Vec<Date> = calendar
+        .holidays()
+        .iter()
+        .map(|h| h.value)
+        .filter(|&d| !weekends.contains(d.weekday()))
+        .collect();
+    holidays.sort_unstable();
+    holidays.dedup();
+    (weekends, holidays)
 }
 
-impl BitmapIndex {
-    fn from_words(mut words: Vec<u64>) -> Result<(Self, u64), CalendarError> {
-        debug_assert_eq!(words.len(), NUM_WORDS);
-        words[NUM_WORDS - 1] &= LAST_WORD_MASK;
-
-        let mut summaries = vec![0u64; NUM_GROUPS];
-        let mut any_open = false;
-        let mut sum = 0u64;
-
-        for (w, &word) in words.iter().enumerate() {
-            sum = sum.wrapping_add(mix_word(w, word));
-            if word != 0 {
-                any_open = true;
-                summaries[w / 64] |= 1u64 << (w % 64);
-            }
-        }
-
-        if !any_open {
-            return Err(CalendarError::NoBusinessDay);
-        }
-
-        let mut prev_group = vec![u32::MAX; NUM_GROUPS];
-        let mut last_non_empty = u32::MAX;
-        for (g, &s) in summaries.iter().enumerate() {
-            prev_group[g] = last_non_empty;
-            if s != 0 {
-                last_non_empty = g as u32;
-            }
-        }
-
-        let mut next_group = vec![u32::MAX; NUM_GROUPS];
-        let mut next_non_empty = u32::MAX;
-        for (g, &s) in summaries.iter().enumerate().rev() {
-            next_group[g] = next_non_empty;
-            if s != 0 {
-                next_non_empty = g as u32;
-            }
-        }
-
-        let fingerprint = finalize_fingerprint(sum);
-        Ok((
-            Self {
-                words,
-                summaries,
-                prev_group,
-                next_group,
-            },
-            fingerprint,
-        ))
-    }
-
-    fn is_business_day(&self, date: Date) -> bool {
-        let ord = date_to_ordinal(date) as usize;
-        ((self.words[ord / 64] >> (ord % 64)) & 1) != 0
-    }
-
-    fn previous_before(&self, date: Date) -> Option<Date> {
-        let ord = date_to_ordinal(date);
-        if ord == 0 {
-            return None;
-        }
-        let target = ord - 1;
-        let word_idx = (target / 64) as usize;
-        let bit_idx = target % 64;
-
-        let mask = u64::MAX >> (63 - bit_idx);
-        let w = self.words[word_idx] & mask;
-        if w != 0 {
-            let found_bit = 63 - w.leading_zeros();
-            return Some(ordinal_to_date((word_idx as u32) * 64 + found_bit));
-        }
-
-        let group_idx = word_idx / 64;
-        let word_in_group = (word_idx % 64) as u32;
-        if word_in_group > 0 {
-            let gmask = u64::MAX >> (64 - word_in_group);
-            let s = self.summaries[group_idx] & gmask;
-            if s != 0 {
-                let found_word_in_group = 63 - s.leading_zeros();
-                let found_word_idx = group_idx * 64 + found_word_in_group as usize;
-                let found_bit = 63 - self.words[found_word_idx].leading_zeros();
-                return Some(ordinal_to_date((found_word_idx as u32) * 64 + found_bit));
-            }
-        }
-
-        let pg = self.prev_group[group_idx];
-        if pg == u32::MAX {
-            return None;
-        }
-        let pg = pg as usize;
-        let s = self.summaries[pg];
-        let found_word_in_group = 63 - s.leading_zeros();
-        let found_word_idx = pg * 64 + found_word_in_group as usize;
-        let found_bit = 63 - self.words[found_word_idx].leading_zeros();
-        Some(ordinal_to_date((found_word_idx as u32) * 64 + found_bit))
-    }
-
-    fn next_after(&self, date: Date) -> Option<Date> {
-        let ord = date_to_ordinal(date);
-        let target = ord + 1;
-        if target as usize >= TOTAL_DAYS {
-            return None;
-        }
-        let word_idx = (target / 64) as usize;
-        let bit_idx = target % 64;
-
-        let mask = u64::MAX << bit_idx;
-        let w = self.words[word_idx] & mask;
-        if w != 0 {
-            let found_bit = w.trailing_zeros();
-            return Some(ordinal_to_date((word_idx as u32) * 64 + found_bit));
-        }
-
-        let group_idx = word_idx / 64;
-        let word_in_group = (word_idx % 64) as u32;
-        if word_in_group < 63 {
-            let gmask = u64::MAX << (word_in_group + 1);
-            let s = self.summaries[group_idx] & gmask;
-            if s != 0 {
-                let found_word_in_group = s.trailing_zeros();
-                let found_word_idx = group_idx * 64 + found_word_in_group as usize;
-                let found_bit = self.words[found_word_idx].trailing_zeros();
-                return Some(ordinal_to_date((found_word_idx as u32) * 64 + found_bit));
-            }
-        }
-
-        let ng = self.next_group[group_idx];
-        if ng == u32::MAX {
-            return None;
-        }
-        let ng = ng as usize;
-        let s = self.summaries[ng];
-        let found_word_in_group = s.trailing_zeros();
-        let found_word_idx = ng * 64 + found_word_in_group as usize;
-        let found_bit = self.words[found_word_idx].trailing_zeros();
-        Some(ordinal_to_date((found_word_idx as u32) * 64 + found_bit))
-    }
+pub(crate) fn calendar_fingerprint(calendar: &Calendar) -> u64 {
+    let (weekends, holidays) = normalized_weekly_parts(calendar);
+    weekly_fingerprint(weekends, &holidays)
 }
 
-const _: () = assert!(MIN_WEEKDAY_IDX == 0);
+struct Fnv1a(u64);
 
-#[inline]
-const fn ordinal_weekday(ord: u32) -> u8 {
-    (ord % 7) as u8
-}
+impl Fnv1a {
+    fn new(tag: &[u8]) -> Self {
+        let mut h = Self(0xcbf2_9ce4_8422_2325);
+        h.bytes(tag);
+        h.byte(0xff);
+        h
+    }
 
-#[inline]
-fn step_back_past_weekends(mut ord: u32, weekends: WeekendMask) -> Option<u32> {
-    while weekends.contains_index(ordinal_weekday(ord)) {
-        if ord == 0 {
-            return None;
+    fn byte(&mut self, b: u8) {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.byte(b);
         }
-        ord -= 1;
     }
-    Some(ord)
-}
 
-#[inline]
-fn step_forward_past_weekends(mut ord: u32, weekends: WeekendMask) -> Option<u32> {
-    while (ord as usize) < TOTAL_DAYS && weekends.contains_index(ordinal_weekday(ord)) {
-        ord += 1;
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
     }
-    if (ord as usize) < TOTAL_DAYS {
-        Some(ord)
-    } else {
-        None
+
+    fn finish(self) -> u64 {
+        self.0.max(1)
     }
-}
-
-/// Bit `i` of the returned 7-bit mask is 1 iff weekday `i` (`0 = Monday .. 6 = Sunday`) is open.
-#[inline]
-const fn rotated_open_mask(weekends: WeekendMask) -> u8 {
-    (!weekends.bits()) & 0x7f
-}
-
-/// Number of non-weekend dates strictly before `ord` in `0..=TOTAL_DAYS`.
-#[inline]
-const fn open_rank(ord: u32, weekends: WeekendMask) -> u32 {
-    let rotated = rotated_open_mask(weekends);
-    let weeks = ord / 7;
-    let rem = ord % 7;
-    let per_week = rotated.count_ones();
-    let rem_mask = ((1u16 << rem) - 1) as u8;
-    weeks * per_week + (rotated & rem_mask).count_ones()
-}
-
-/// Seven repeating 64-bit availability words (`word w` repeats with `w % 7` because `64 % 7 == 1`).
-fn weekly_patterns(weekends: WeekendMask) -> [u64; 7] {
-    let rotated = rotated_open_mask(weekends);
-    let mut patterns = [0u64; 7];
-    for (k, pattern) in patterns.iter_mut().enumerate() {
-        let mut word = 0u64;
-        for bit in 0..64 {
-            if ((rotated >> ((k + bit) % 7)) & 1) != 0 {
-                word |= 1u64 << bit;
-            }
-        }
-        *pattern = word;
-    }
-    patterns
-}
-
-static WEEKLY_BASE_SUMS: [OnceLock<u64>; 127] = [const { OnceLock::new() }; 127];
-
-fn base_weekly_sum(weekends: WeekendMask) -> u64 {
-    let idx = usize::from(weekends.bits());
-    *WEEKLY_BASE_SUMS[idx].get_or_init(|| {
-        let patterns = weekly_patterns(weekends);
-        let mut sum = 0u64;
-        for w in 0..NUM_WORDS {
-            let mut word = patterns[w % 7];
-            if w == NUM_WORDS - 1 {
-                word &= LAST_WORD_MASK;
-            }
-            sum = sum.wrapping_add(mix_word(w, word));
-        }
-        sum
-    })
-}
-
-fn apply_holiday_word(sum: u64, patterns: &[u64; 7], word_idx: usize, holiday_mask: u64) -> u64 {
-    let mut base_word = patterns[word_idx % 7];
-    if word_idx == NUM_WORDS - 1 {
-        base_word &= LAST_WORD_MASK;
-    }
-    let modified_word = base_word & !holiday_mask;
-    sum.wrapping_sub(mix_word(word_idx, base_word))
-        .wrapping_add(mix_word(word_idx, modified_word))
 }
 
 fn weekly_fingerprint(weekends: WeekendMask, holidays: &[Date]) -> u64 {
-    let mut sum = base_weekly_sum(weekends);
-    if !holidays.is_empty() {
-        let patterns = weekly_patterns(weekends);
-        let mut cur: Option<(usize, u64)> = None;
-        for &holiday in holidays {
-            let ord = date_to_ordinal(holiday) as usize;
-            let word_idx = ord / 64;
-            let bit = 1u64 << (ord % 64);
-            match &mut cur {
-                Some((w, mask)) if *w == word_idx => *mask |= bit,
-                Some((w, mask)) => {
-                    sum = apply_holiday_word(sum, &patterns, *w, *mask);
-                    cur = Some((word_idx, bit));
-                }
-                None => cur = Some((word_idx, bit)),
-            }
-        }
-        if let Some((w, mask)) = cur {
-            sum = apply_holiday_word(sum, &patterns, w, mask);
+    let mut h = Fnv1a::new(b"business-calendar:weekly:v1");
+    h.byte(weekends.bits());
+    h.u64(holidays.len() as u64);
+    for d in holidays {
+        h.bytes(&d.year().to_le_bytes());
+        h.byte(d.month() as u8);
+        h.byte(d.day() as u8);
+    }
+    h.finish()
+}
+
+fn dynamic_fingerprint(calculators: &[Arc<dyn BusinessDayCalculator>]) -> u64 {
+    let mut known: Vec<u64> = Vec::with_capacity(calculators.len());
+    let mut opaque_count = 0u64;
+    for calc in calculators {
+        match calc.fingerprint() {
+            Some(fp) => known.push(fp),
+            None => opaque_count += 1,
         }
     }
-    finalize_fingerprint(sum)
-}
+    known.sort_unstable();
 
-/// FNV-1a mix of `"business-calendar:index:v1"` with `(MIN_UNIX_DAY, MAX_UNIX_DAY, TOTAL_DAYS)`.
-const FINGERPRINT_TAG: u64 = 0x3dd6_ed76_e8bc_6914;
-
-#[inline]
-const fn splitmix64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-#[inline]
-const fn mix_word(word_idx: usize, word: u64) -> u64 {
-    splitmix64(word ^ (word_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-}
-
-#[inline]
-const fn finalize_fingerprint(sum: u64) -> u64 {
-    let fp = splitmix64(FINGERPRINT_TAG ^ sum);
-    if fp == 0 { 1 } else { fp }
+    let mut h = Fnv1a::new(b"business-calendar:dynamic:v1");
+    h.u64(known.len() as u64);
+    for fp in known {
+        h.u64(fp);
+    }
+    h.u64(opaque_count);
+    h.finish()
 }
 
 #[cfg(test)]
@@ -761,30 +439,61 @@ mod tests {
             ),
             Ok(date(2026, 1, 2))
         );
-        assert_eq!(calc.to_index().unwrap().fingerprint(), idx.fingerprint());
+        assert_eq!(calc.fingerprint(), Some(idx.fingerprint()));
     }
 
     #[test]
-    fn weekly_and_bitmap_fingerprints_match_and_mixed_intersection_works() {
+    fn mixed_weekly_and_dynamic_intersection_and_fingerprints() {
         let mut cal = Calendar::new("match", false).with_weekends(WeekendMask::FRIDAY_SATURDAY);
         cal.add("H1", date(2026, 1, 1))
             .add("H2", date(2026, 1, 2)) // Friday weekend, normalized out
             .add("H3", date(2026, 1, 4));
         let weekly = cal.to_index().unwrap();
-        let bitmap = CalendarIndex::from_predicate(|d| cal.is_business_day(d)).unwrap();
-        assert_eq!(weekly.fingerprint(), bitmap.fingerprint());
+        let pred = CalendarIndex::from_predicate(|d| d.month() != 1 || d.day() != 5);
+        assert_ne!(pred.fingerprint(), 0);
 
-        let only_jan = CalendarIndex::from_predicate(|d| d.month() != 1 || d.day() != 5).unwrap();
-        let mixed = CalendarIndex::intersection(&[weekly, only_jan, bitmap]).unwrap();
-        assert!(!mixed.is_business_day(date(2026, 1, 5)));
-        assert!(!mixed.is_business_day(date(2026, 1, 4)));
-        assert!(mixed.is_business_day(date(2026, 1, 6)));
+        let mixed = CalendarIndex::intersection(&[weekly.clone(), pred.clone()]).unwrap();
+        let mixed_rev = CalendarIndex::intersection(&[pred, weekly]).unwrap();
+        assert_eq!(mixed.fingerprint(), mixed_rev.fingerprint());
+
+        // Same month/day across different years must hash differently (exercises year bytes),
+        // and Dynamic indexes with known calendars vs 1/2 opaque calculators must differ cleanly.
+        let mut cal_2027 = Calendar::new("y27", false);
+        cal_2027.add("H1", date(2027, 1, 5));
+        let mut cal_2028 = Calendar::new("y28", false);
+        cal_2028.add("H1", date(2028, 1, 5));
+        assert_ne!(cal_2027.fingerprint(), cal_2028.fingerprint());
+
+        let agg_k1 = CalendarIndex::from_calculators(vec![Arc::new(cal_2027)]);
+        let agg_k2 = CalendarIndex::from_calculators(vec![Arc::new(cal_2028)]);
+        assert_ne!(agg_k1.fingerprint(), agg_k2.fingerprint());
+
+        struct Opaque(i8);
+        impl BusinessDayCalculator for Opaque {
+            fn is_business_day(&self, d: Date) -> bool {
+                d.day() != self.0
+            }
+        }
+        let o1: Arc<dyn BusinessDayCalculator> = Arc::new(Opaque(1));
+        let o2: Arc<dyn BusinessDayCalculator> = Arc::new(Opaque(2));
+        let d_one = CalendarIndex::from_calculators(vec![o1.clone()]);
+        let d_two = CalendarIndex::from_calculators(vec![o1, o2]);
+        assert_ne!(d_one.fingerprint(), d_two.fingerprint());
+
+        // Chaining another Weekly index flattens any Dynamic index cleanly.
+        let extra =
+            CalendarIndex::from_calendar(Calendar::new("E", false).add("E", date(2026, 1, 7)))
+                .unwrap();
+        let chained = CalendarIndex::intersection(&[mixed, extra]).unwrap();
+        assert!(!chained.is_business_day(date(2026, 1, 5)));
+        assert!(!chained.is_business_day(date(2026, 1, 4)));
+        assert!(!chained.is_business_day(date(2026, 1, 7)));
+        assert!(chained.is_business_day(date(2026, 1, 6)));
     }
 
     #[test]
-    fn weekly_contiguous_holiday_runs_and_bounds() {
+    fn contiguous_holiday_runs_and_extreme_nominal_ranges() {
         let mut cal = Calendar::new("runs", false).with_weekends(WeekendMask::NONE);
-        // Contiguous run at Date::MIN and at Date::MAX, plus an interior multi-day run.
         cal.add("min0", Date::MIN)
             .add("min1", Date::MIN.tomorrow().unwrap())
             .add("max1", Date::MAX.yesterday().unwrap())
@@ -802,7 +511,6 @@ mod tests {
         assert_eq!(idx.next_after(date(2026, 5, 1)), Some(date(2026, 5, 4)));
         assert_eq!(idx.next_after(Date::MAX.yesterday().unwrap()), None);
 
-        // Extreme nominal ranges when no previous or no next open day exists.
         let min_open = Date::MIN.tomorrow().unwrap().tomorrow().unwrap();
         let max_open = Date::MAX.yesterday().unwrap().yesterday().unwrap();
         assert_eq!(
@@ -831,39 +539,17 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_multi_group_jumps_and_weekly_all_closed_error() {
-        // Construct a sparse BitmapIndex directly across multiple 64-word groups to exercise
-        // intra-word, intra-group summary, and inter-group prev_group/next_group paths.
-        let mut words = vec![0u64; NUM_WORDS];
-        let ord_a = 10u32; // group 0, word 0, bit 10
-        let ord_b = 64u32 * 5 + 3; // group 0, word 5, bit 3
-        let ord_c = 64u32 * (64 * 3 + 2) + 7; // group 3, word 2, bit 7
-        for ord in [ord_a, ord_b, ord_c] {
-            words[(ord / 64) as usize] |= 1u64 << (ord % 64);
-        }
-        let (bitmap, _fp) = BitmapIndex::from_words(words).unwrap();
-
-        let da = ordinal_to_date(ord_a);
-        let db = ordinal_to_date(ord_b);
-        let dc = ordinal_to_date(ord_c);
-
-        assert_eq!(bitmap.previous_before(da), None);
-        assert_eq!(bitmap.previous_before(db), Some(da));
-        assert_eq!(bitmap.previous_before(dc), Some(db));
-        assert_eq!(bitmap.next_after(da), Some(db));
-        assert_eq!(bitmap.next_after(db), Some(dc));
-        assert_eq!(bitmap.next_after(dc), None);
-
-        // Weekly all-closed rejection check via from_weekly_parts.
-        let all_weekends = WeekendMask::from_bits(0x7e).unwrap(); // only Sunday open
-        let total_sundays = open_rank(TOTAL_DAYS as u32, all_weekends) as usize;
-        let all_sundays: Vec<Date> = (0..TOTAL_DAYS as u32)
-            .filter(|&o| !all_weekends.contains_index(ordinal_weekday(o)))
-            .map(ordinal_to_date)
-            .collect();
-        assert_eq!(all_sundays.len(), total_sundays);
+    fn weekly_intersection_rejects_disjoint_weekends() {
+        let a = Calendar::new("A", false)
+            .with_weekends(WeekendMask::from_bits(0b000_1111).unwrap())
+            .to_index()
+            .unwrap();
+        let b = Calendar::new("B", false)
+            .with_weekends(WeekendMask::from_bits(0b111_0000).unwrap())
+            .to_index()
+            .unwrap();
         assert_eq!(
-            CalendarIndex::from_weekly_parts(all_weekends, all_sundays).unwrap_err(),
+            CalendarIndex::intersection(&[a, b]).unwrap_err(),
             CalendarError::NoBusinessDay
         );
     }

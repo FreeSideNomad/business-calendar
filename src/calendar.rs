@@ -213,6 +213,11 @@ impl Calendar {
         CalendarIndex::from_calendar(self)
     }
 
+    /// Deterministic availability fingerprint ignoring metadata, descriptions, and insertion order.
+    pub fn fingerprint(&self) -> u64 {
+        crate::index::calendar_fingerprint(self)
+    }
+
     /// Materialise a joint calendar whose open days are open in every constituent calendar.
     ///
     /// Constituent `is_default` flags are ignored; the returned calendar uses `name` and
@@ -262,8 +267,8 @@ impl BusinessDayCalculator for Calendar {
         Calendar::try_get_calculated_business_day(self, date, calculation)
     }
 
-    fn to_index(&self) -> Result<CalendarIndex, CalendarError> {
-        Calendar::to_index(self)
+    fn fingerprint(&self) -> Option<u64> {
+        Some(Calendar::fingerprint(self))
     }
 }
 
@@ -297,7 +302,12 @@ mod tests {
             ),
             Ok(date(2026, 3, 1))
         );
-        assert!(!calc.to_index().unwrap().is_business_day(date(2026, 2, 10)));
+        assert_eq!(calc.fingerprint(), Some(cal.fingerprint()));
+        assert_eq!(cal.fingerprint(), cal.to_index().unwrap().fingerprint());
+        assert_ne!(
+            cal.fingerprint(),
+            Calendar::new("empty", false).fingerprint()
+        );
 
         assert_eq!(
             cal.get_calculated_business_day(Date::MIN, BusinessDayCalculation::PreviousBusinessDay),

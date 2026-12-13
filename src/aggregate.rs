@@ -20,11 +20,9 @@ impl AggregateCalendar {
         if calendars.is_empty() {
             return Err(CalendarError::EmptyAggregate);
         }
-        let mut indexes = Vec::with_capacity(calendars.len());
-        for cal in &calendars {
-            indexes.push(cal.to_index()?);
-        }
-        Self::from_indexes(&indexes)
+        Ok(Self {
+            index: CalendarIndex::from_calculators(calendars),
+        })
     }
 
     /// Combine pre-built indexes by joint business-day intersection.
@@ -91,8 +89,8 @@ impl BusinessDayCalculator for AggregateCalendar {
         AggregateCalendar::try_get_calculated_business_day(self, date, calculation)
     }
 
-    fn to_index(&self) -> Result<CalendarIndex, CalendarError> {
-        AggregateCalendar::to_index(self)
+    fn fingerprint(&self) -> Option<u64> {
+        Some(AggregateCalendar::fingerprint(self))
     }
 }
 
@@ -125,6 +123,6 @@ mod tests {
             ),
             Ok(date(2026, 1, 2))
         );
-        assert_eq!(calc.to_index().unwrap().fingerprint(), agg.fingerprint());
+        assert_eq!(calc.fingerprint(), Some(agg.fingerprint()));
     }
 }

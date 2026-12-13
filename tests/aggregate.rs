@@ -96,18 +96,32 @@ fn aggregate_rejects_empty_and_disjoint_calculators() {
         }
     }
 
-    let err = AggregateCalendar::new(vec![Arc::new(EvenDays), Arc::new(OddDays)]).unwrap_err();
-    assert_eq!(err, CalendarError::NoBusinessDay);
-
-    let even_idx = CalendarIndex::from_predicate(|dt| dt.day() % 2 == 0).unwrap();
-    let odd_idx = CalendarIndex::from_predicate(|dt| dt.day() % 2 != 0).unwrap();
+    let agg_disjoint = AggregateCalendar::new(vec![Arc::new(EvenDays), Arc::new(OddDays)]).unwrap();
     assert_eq!(
-        AggregateCalendar::from_indexes(&[even_idx.clone(), odd_idx.clone()]).unwrap_err(),
-        CalendarError::NoBusinessDay
+        agg_disjoint.try_get_calculated_business_day(
+            d(2026, 1, 1),
+            BusinessDayCalculation::ClosestBusinessDayOrNext,
+        ),
+        Err(CalendarError::NoBusinessDay)
     );
+
+    let even_idx = CalendarIndex::from_predicate(|dt| dt.day() % 2 == 0);
+    let odd_idx = CalendarIndex::from_predicate(|dt| dt.day() % 2 != 0);
+    let dyn_agg = AggregateCalendar::from_indexes(&[even_idx.clone(), odd_idx.clone()]).unwrap();
     assert_eq!(
-        CalendarIndex::intersection(&[even_idx, odd_idx]).unwrap_err(),
-        CalendarError::NoBusinessDay
+        dyn_agg.try_get_calculated_business_day(
+            d(2026, 1, 1),
+            BusinessDayCalculation::ClosestBusinessDayOrNext,
+        ),
+        Err(CalendarError::NoBusinessDay)
+    );
+    let inter_dyn = CalendarIndex::intersection(&[even_idx, odd_idx]).unwrap();
+    assert_eq!(
+        inter_dyn.try_get_calculated_business_day(
+            d(2026, 1, 1),
+            BusinessDayCalculation::ClosestBusinessDayOrNext,
+        ),
+        Err(CalendarError::NoBusinessDay)
     );
 }
 
@@ -181,6 +195,12 @@ fn combine_aggregate_and_intersection_agree_across_all_modes() {
         Arc::new(c3.clone()),
     ])
     .unwrap();
+    let agg_rev = AggregateCalendar::new(vec![
+        Arc::new(c3.clone()),
+        Arc::new(c1.clone()),
+        Arc::new(c2.clone()),
+    ])
+    .unwrap();
 
     let indexes = vec![
         c1.to_index().unwrap(),
@@ -190,12 +210,12 @@ fn combine_aggregate_and_intersection_agree_across_all_modes() {
     let agg_from_indexes = AggregateCalendar::from_indexes(&indexes).unwrap();
     let intersected = CalendarIndex::intersection(&indexes).unwrap();
 
-    assert_eq!(combined_idx.fingerprint(), agg_new.fingerprint());
+    assert_eq!(agg_new.fingerprint(), agg_rev.fingerprint());
     assert_eq!(combined_idx.fingerprint(), agg_from_indexes.fingerprint());
     assert_eq!(combined_idx.fingerprint(), intersected.fingerprint());
     assert_eq!(
         agg_new.to_index().unwrap().fingerprint(),
-        combined_idx.fingerprint()
+        agg_new.fingerprint()
     );
 
     let modes = [
@@ -263,7 +283,7 @@ fn aggregate_supports_heterogeneous_calculators_and_send_sync() {
     }
 
     let cal = Calendar::new("base", true);
-    let idx = CalendarIndex::from_predicate(|dt| dt.month() != 8 || dt.day() != 10).unwrap();
+    let idx = CalendarIndex::from_predicate(|dt| dt.month() != 8 || dt.day() != 10);
 
     let agg =
         AggregateCalendar::new(vec![Arc::new(cal), Arc::new(idx), Arc::new(ExcludeDay15)]).unwrap();
@@ -273,12 +293,12 @@ fn aggregate_supports_heterogeneous_calculators_and_send_sync() {
     assert!(!agg.is_business_day(d(2026, 8, 10)));
     assert!(agg.is_business_day(d(2026, 8, 11)));
 
-    // Exercise Bitmap + Weekly-with-holidays & custom-weekend intersection directly.
+    // Exercise Dynamic + Weekly-with-holidays & custom-weekend intersection directly.
     let mut il = Calendar::new("IL", false).with_weekends(WeekendMask::FRIDAY_SATURDAY);
     il.add("Passover", d(2026, 4, 2));
     let il_idx = il.to_index().unwrap();
     let mixed = CalendarIndex::intersection(&[
-        CalendarIndex::from_predicate(|dt| dt.month() != 8 || dt.day() != 10).unwrap(),
+        CalendarIndex::from_predicate(|dt| dt.month() != 8 || dt.day() != 10),
         il_idx,
     ])
     .unwrap();

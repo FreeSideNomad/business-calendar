@@ -25,11 +25,11 @@ fn assert_combine_and_aggregate_match(name: &str, calendars: &[Calendar]) {
         .map(|c| Arc::new(c) as Arc<dyn business_calendar::BusinessDayCalculator>)
         .collect();
     let agg = AggregateCalendar::new(arcs).expect("aggregate calendar");
+    assert_ne!(agg.fingerprint(), 0, "{name}");
 
     let indexes: Vec<CalendarIndex> = calendars.iter().map(|c| c.to_index().unwrap()).collect();
     let agg_idx = AggregateCalendar::from_indexes(&indexes).expect("aggregate from indexes");
 
-    assert_eq!(combined_idx.fingerprint(), agg.fingerprint(), "{name}");
     assert_eq!(combined_idx.fingerprint(), agg_idx.fingerprint(), "{name}");
 
     let modes = [

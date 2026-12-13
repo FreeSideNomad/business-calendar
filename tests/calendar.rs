@@ -152,8 +152,7 @@ fn next_business_day_this_month_or_previous_good_friday_and_month_end() {
 fn modified_following_compares_year_and_month_across_year_boundary() {
     // Close all days from 2026-01-31 through 2027-01-03.
     // The next open business day after 2026-01-31 is 2027-01-04 (same month=1, different year!).
-    let idx =
-        CalendarIndex::from_predicate(|dt| dt < d(2026, 1, 31) || dt >= d(2027, 1, 4)).unwrap();
+    let idx = CalendarIndex::from_predicate(|dt| dt < d(2026, 1, 31) || dt >= d(2027, 1, 4));
 
     assert_eq!(
         idx.try_get_calculated_business_day(
@@ -315,10 +314,11 @@ fn boundary_errors_and_legacy_clamping() {
         );
     }
 
-    assert!(matches!(
-        CalendarIndex::from_predicate(|_| false),
+    let never = CalendarIndex::from_predicate(|_| false);
+    assert_eq!(
+        never.try_get_calculated_business_day(d(2026, 1, 1), ClosestBusinessDayOrNext),
         Err(CalendarError::NoBusinessDay)
-    ));
+    );
 }
 
 #[test]
@@ -347,7 +347,7 @@ fn index_strict_neighbors_and_nominal_ranges() {
     assert_eq!(idx.next_after(sat), Some(d(2026, 1, 12)));
 
     // Extreme boundaries with open endpoints.
-    let all_open = CalendarIndex::from_predicate(|_| true).unwrap();
+    let all_open = CalendarIndex::from_predicate(|_| true);
     assert_eq!(all_open.previous_before(Date::MIN), None);
     assert_eq!(all_open.next_after(Date::MAX), None);
     assert_eq!(all_open.next_after(Date::MIN), Date::MIN.tomorrow().ok());
@@ -472,66 +472,49 @@ fn trait_default_methods_work_on_custom_calculator() {
         ),
         Ok(d(2026, 1, 4))
     );
-    let idx = calc.to_index().unwrap();
+    let idx = CalendarIndex::from_calculator(std::sync::Arc::new(EverySecondDay));
     assert!(!idx.is_business_day(d(2026, 1, 3)));
     assert!(idx.is_business_day(d(2026, 1, 4)));
 }
 
 #[test]
-fn mutant_triage_cross_tier_bitmap_jumps_and_boundary_arithmetic() {
+fn weekly_vs_dynamic_parity_and_extreme_boundaries() {
     use std::sync::Arc;
 
-    // 1. Cross-tier WeeklyIndex vs BitmapIndex fingerprint parity (multi-holiday words,
-    // asymmetric non-standard weekends, and Date::MAX last-word mask bits).
+    // WeeklyIndex vs Dynamic parity on standard/Friday-Saturday/no-weekend calendars
+    // including contiguous runs and Date::MIN / Date::MAX boundaries.
     for weekends in [
         WeekendMask::NONE,
         WeekendMask::FRIDAY_SATURDAY,
         WeekendMask::SATURDAY_SUNDAY,
     ] {
-        let mut cal = Calendar::new("cross-tier", false).with_weekends(weekends);
+        let mut cal = Calendar::new("parity", false).with_weekends(weekends);
         cal.add("W0-a", d(2027, 1, 4))
             .add("W0-b", d(2027, 1, 6))
-            .add("W0-c", d(2027, 1, 11))
-            .add("Min+1", d(-9999, 1, 4))
+            .add("Min", Date::MIN)
             .add("Max", Date::MAX);
-        let weekly = cal.to_index().unwrap();
-        let bitmap = CalendarIndex::from_predicate(|dt| cal.is_business_day(dt)).unwrap();
-        assert_eq!(weekly.fingerprint(), bitmap.fingerprint());
-
-        // Contiguous multi-holiday week exercises WeeklyIndex binary search and rotated_open_mask.
-        let mut block = Calendar::new("block", false).with_weekends(weekends);
         for off in 0..10 {
-            block.add("block", Date::new(2027, 3, 1 + off).unwrap());
+            cal.add("block", Date::new(2027, 3, 1 + off).unwrap());
         }
-        let bw = block.to_index().unwrap();
-        let bb = CalendarIndex::from_predicate(|dt| block.is_business_day(dt)).unwrap();
-        assert_eq!(bw.fingerprint(), bb.fingerprint());
+        let weekly = cal.to_index().unwrap();
+        let arc_cal: Arc<dyn BusinessDayCalculator> = Arc::new(cal.clone());
+        let dynamic = CalendarIndex::from_calculator(arc_cal);
         for probe in 1..=14 {
             let p = d(2027, 3, probe);
             assert_eq!(
-                bw.previous_before(p),
-                bb.previous_before(p),
+                weekly.previous_before(p),
+                dynamic.previous_before(p),
                 "{weekends:?} {p}"
             );
-            assert_eq!(bw.next_after(p), bb.next_after(p), "{weekends:?} {p}");
+            assert_eq!(
+                weekly.next_after(p),
+                dynamic.next_after(p),
+                "{weekends:?} {p}"
+            );
         }
     }
 
-    // 2. Sparse BitmapIndex across multi-word (>64d) and multi-group (>4096d) boundaries.
-    let sparse = CalendarIndex::from_predicate(|dt| {
-        dt == d(2000, 1, 1) || dt == d(2000, 6, 1) || dt == d(2020, 1, 1)
-    })
-    .unwrap();
-    assert_eq!(sparse.previous_before(d(2020, 1, 1)), Some(d(2000, 6, 1)));
-    assert_eq!(sparse.previous_before(d(2027, 1, 1)), Some(d(2020, 1, 1)));
-    assert_eq!(sparse.previous_before(d(2000, 6, 1)), Some(d(2000, 1, 1)));
-    assert_eq!(sparse.previous_before(d(2000, 1, 1)), None);
-    assert_eq!(sparse.next_after(d(2000, 1, 1)), Some(d(2000, 6, 1)));
-    assert_eq!(sparse.next_after(d(2000, 6, 1)), Some(d(2020, 1, 1)));
-    assert_eq!(sparse.next_after(d(1990, 1, 1)), Some(d(2000, 1, 1)));
-    assert_eq!(sparse.next_after(d(2020, 1, 1)), None);
-
-    // 3. Ancient/negative civil dates across Julian/Gregorian era transitions & Date::MIN.
+    // Ancient/negative civil dates and 400-year leap boundaries across Julian/Gregorian transitions.
     let bc_idx = Calendar::new("bc", false).to_index().unwrap();
     for probe in [d(-9999, 1, 2), d(-500, 3, 15), d(-1, 12, 31)] {
         let p = bc_idx.previous_before(probe).unwrap();
@@ -540,7 +523,7 @@ fn mutant_triage_cross_tier_bitmap_jumps_and_boundary_arithmetic() {
         assert!(bc_idx.is_business_day(p) && bc_idx.is_business_day(n));
     }
 
-    // 4. Trait-object `is_business_day` delegation on Calendar, CalendarIndex, and AggregateCalendar.
+    // Trait-object `is_business_day` delegation on Calendar, CalendarIndex, and AggregateCalendar.
     fn check_dyn(c: &dyn BusinessDayCalculator, open: Date, closed: Date) {
         assert!(c.is_business_day(open));
         assert!(!c.is_business_day(closed));
@@ -553,7 +536,7 @@ fn mutant_triage_cross_tier_bitmap_jumps_and_boundary_arithmetic() {
     check_dyn(&idx, d(2027, 7, 2), d(2027, 7, 1));
     check_dyn(&agg, d(2027, 7, 2), d(2027, 7, 1));
 
-    // 5. 400-year Gregorian era leap-day boundary (`doe = 146_096`).
+    // 400-year Gregorian era leap-day boundary round-trips cleanly.
     assert_eq!(bc_idx.next_after(d(2000, 2, 28)), Some(d(2000, 2, 29)));
     assert_eq!(bc_idx.next_after(d(2000, 2, 29)), Some(d(2000, 3, 1)));
     assert_eq!(bc_idx.previous_before(d(2000, 3, 1)), Some(d(2000, 2, 29)));
