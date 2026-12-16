@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 (2026-12-16)
+
+Recurring schedules move here from `transaction-rules` (which uses them from 0.4.0).
+
+- `Schedule`, `Frequency` and `EndType`: daily, monthly or month-end dates every `interval` days or
+  months, ending never, on an end date or after a number of repeats, with included and excluded
+  dates, moved to business days by a `BusinessDayCalculation`.
+- `Schedule::is_due`, `Schedule::get_all_dates`, and `Schedule::occurrences`, which lists the due
+  dates in a window with the scheduled date each comes from (`Occurrence`).
+- `HORIZON_YEARS` and `horizon`: a schedule with no end runs 50 years from its start.
+- `BusinessDayCalculation::requires_calendar`.
+- `CalendarError::MissingCalendar`, for a schedule that adjusts dates queried without a calendar.
+  `CalendarError` is `#[non_exhaustive]`, so nothing here breaks 0.1 code; the minor version marks
+  the new schedule module.
+
 ## 0.1.1 (2026-12-13)
 
 - Add the explicit crates.io documentation link to docs.rs.

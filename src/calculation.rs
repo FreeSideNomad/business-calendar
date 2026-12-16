@@ -22,6 +22,15 @@ pub enum BusinessDayCalculation {
     NextBusinessDayThisMonthOrPrevious,
 }
 
+impl BusinessDayCalculation {
+    /// Whether this calculation moves dates, and so needs a calendar: every one but
+    /// [`AnyDay`](Self::AnyDay).
+    #[must_use]
+    pub const fn requires_calendar(self) -> bool {
+        !matches!(self, Self::AnyDay)
+    }
+}
+
 /// Trait for calendar predicates supporting checked business-day adjustment.
 ///
 /// Only [`BusinessDayCalculator::is_business_day`] is required from implementers. The remaining

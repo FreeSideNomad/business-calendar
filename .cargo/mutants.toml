@@ -10,4 +10,14 @@ exclude_re = [
     'index\.rs:.*replace \+= with \*= in CalendarIndex::intersect_weekly',
     # FNV-1a mix/padding internals are pure hashing constants tested for order independence & collisions.
     'index\.rs:.* in Fnv1a::',
+    # Schedule: a lower start for the scheduled dates only walks more of them; the result is the same.
+    # Schedule: horizon_limit's year check only skips computing the horizon early; the limit agrees.
+    'replace - with \+ in Schedule::horizon_limit',
+    'replace Schedule::scheduled_lower -> Date with Default::default\(\)',
+    # Schedule: mutants that stop the scheduled dates advancing hang the tests rather than survive.
+    'replace Schedule::scheduled_at -> Option<Date>',
+    'replace (== with !=|< with (==|>)) in Schedule::scheduled_at',
+    "replace <impl Iterator for Scheduled<'_>>::next -> Option<Date> with Some",
+    "replace \\|\\| with && in <impl Iterator for Scheduled<'_>>::next",
+    'replace >= with < in Schedule::first_scheduled_on_or_after',
 ]

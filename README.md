@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/business-calendar/badge.svg)](https://docs.rs/business-calendar)
 [![CI](https://github.com/FreeSideNomad/business-calendar/actions/workflows/ci.yml/badge.svg)](https://github.com/FreeSideNomad/business-calendar/actions/workflows/ci.yml)
 
-Business-day calendars, custom weekend masks, joint calendars (e.g. US + Canada or US + Israel), compiled immutable availability indexes (`CalendarIndex`), and checked financial date adjustments for Rust (`#![forbid(unsafe_code)]`, Rust 1.85+).
+Business-day calendars, custom weekend masks, joint calendars (e.g. US + Canada or US + Israel), compiled immutable availability indexes (`CalendarIndex`), checked financial date adjustments, and recurring schedules for Rust (`#![forbid(unsafe_code)]`, Rust 1.85+).
 
 ## Features
 
@@ -19,7 +19,8 @@ Business-day calendars, custom weekend masks, joint calendars (e.g. US + Canada 
   - `Calendar::combine` materialises multiple `Calendar` values into one serialisable joint calendar (holiday union + bitwise OR of weekend masks).
   - `CalendarIndex::from_calculators` intersects arbitrary `Arc<dyn BusinessDayCalculator>` implementations. Use `CalendarIndex::intersection` for compiled indexes. A joint day is open only when all calendars are open.
 - **`CalendarIndex` (normalized weekly sets + direct calculator references):** Normalizes concrete `Calendar` definitions into deduplicated `(WeekendMask, sorted non-weekend holidays)` for order-independent `fingerprint()` hashes and merged intersections, wraps custom `BusinessDayCalculator` / predicate implementations directly by reference without scanning `Date::MIN..=Date::MAX`, and provides exact inverse nominal-date ranges (`nominal_range`).
-- **Checked arithmetic & optional Serde:** `Calendar::to_index` is infallible. Checked `try_get_*` methods and joint index builders return structured `CalendarError` variants (`InvalidWeekendMask`, `EmptyAggregate`, `NoBusinessDay`, `NoPreviousBusinessDay`, `NoNextBusinessDay`, `NoBusinessDayInMonth`). Optional `serde` feature (`jiff/serde` + `serde`).
+- **Recurring schedules (`Schedule`):** daily, monthly or month-end dates every `interval` days or months, ending never (at a 50-year horizon), on an end date or after a number of repeats, with included and excluded dates, each moved to a business day by a `BusinessDayCalculation`. `is_due` and `get_all_dates` answer the usual questions; `occurrences` lists the due dates in a window with the scheduled date each comes from.
+- **Checked arithmetic & optional Serde:** `Calendar::to_index` is infallible. Checked `try_get_*` methods and joint index builders return structured `CalendarError` variants (`InvalidWeekendMask`, `EmptyAggregate`, `NoBusinessDay`, `NoPreviousBusinessDay`, `NoNextBusinessDay`, `NoBusinessDayInMonth`, `MissingCalendar`). Optional `serde` feature (`jiff/serde` + `serde`).
 
 ## Usage
 
@@ -104,14 +105,41 @@ assert_eq!(
 );
 ```
 
+### A monthly schedule on a calendar
+
+```rust
+use business_calendar::{BusinessDayCalculation, Calendar, Date, EndType, Frequency, Occurrence, Schedule};
+
+let cal = Calendar::new("WEEKEND", false).to_index();
+let mut payments = Schedule::new(Date::new(2027, 1, 31).unwrap(), EndType::EndRepeats, Frequency::Monthly, 1)
+    .with_adjustment(BusinessDayCalculation::NextBusinessDay);
+payments.number_of_repeats = 3;
+
+// 31 January 2027 is a Sunday: the payment moves to Monday 1 February.
+assert_eq!(
+    payments.get_all_dates(Date::new(2027, 12, 31).unwrap(), Some(&cal))?,
+    [
+        Date::new(2027, 2, 1).unwrap(),
+        Date::new(2027, 3, 1).unwrap(), // Sunday 28 February moves to Monday 1 March
+        Date::new(2027, 3, 31).unwrap(),
+    ],
+);
+assert!(payments.is_due(Date::new(2027, 3, 1).unwrap(), Some(&cal))?);
+let first: Vec<Occurrence> = payments
+    .occurrences(Date::new(2027, 2, 1).unwrap(), Date::new(2027, 2, 1).unwrap(), Some(&cal))?
+    .collect::<Result<_, _>>()?;
+assert_eq!(first[0].scheduled, Date::new(2027, 1, 31).unwrap());
+# Ok::<(), business_calendar::CalendarError>(())
+```
+
 ## Optional Serde Feature
 
 ```toml
 [dependencies]
-business-calendar = { version = "0.1", features = ["serde"] }
+business-calendar = { version = "0.2", features = ["serde"] }
 ```
 
-When `serde` is enabled, `BusinessDayCalculation`, `HolidayDate`, `WeekendMask`, and `Calendar` derive `Serialize`/`Deserialize` (omitting `weekends` when equal to standard Saturday/Sunday), while compiled `CalendarIndex` values stay transient.
+When `serde` is enabled, `BusinessDayCalculation`, `HolidayDate`, `WeekendMask`, `Calendar`, `Schedule`, `Frequency` and `EndType` derive `Serialize`/`Deserialize` (omitting `weekends` when equal to standard Saturday/Sunday), while compiled `CalendarIndex` values stay transient.
 
 ## Test Coverage
 

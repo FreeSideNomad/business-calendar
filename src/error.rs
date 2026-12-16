@@ -4,6 +4,8 @@ use std::fmt;
 
 use jiff::civil::Date;
 
+use crate::BusinessDayCalculation;
+
 /// Errors returned by calendar construction and checked business-day calculations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -25,6 +27,8 @@ pub enum CalendarError {
         /// Calendar month (`1..=12`).
         month: i8,
     },
+    /// A schedule that adjusts dates by this calculation was asked for dates without a calendar.
+    MissingCalendar(BusinessDayCalculation),
 }
 
 impl fmt::Display for CalendarError {
@@ -42,6 +46,10 @@ impl fmt::Display for CalendarError {
             Self::NoBusinessDayInMonth { year, month } => {
                 write!(f, "no business day in {year:04}-{month:02}")
             }
+            Self::MissingCalendar(adjustment) => write!(
+                f,
+                "schedule uses {adjustment:?} adjustment but no calendar was provided"
+            ),
         }
     }
 }
@@ -83,6 +91,10 @@ mod tests {
                     month: 2,
                 },
                 "no business day in 2026-02",
+            ),
+            (
+                CalendarError::MissingCalendar(BusinessDayCalculation::NextBusinessDay),
+                "schedule uses NextBusinessDay adjustment but no calendar was provided",
             ),
         ];
 
