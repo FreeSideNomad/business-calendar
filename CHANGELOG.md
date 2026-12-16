@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.2.0 (2026-12-16)
+## 0.2.1 (2026-12-15)
+
+Documentation only.
+- The crate description mentions recurring schedules.
+- README examples no longer show rustdoc's hidden lines on crates.io.
+
+## 0.2.0 (2026-12-15)
 
 Recurring schedules move here from `transaction-rules` (which uses them from 0.4.0).
 

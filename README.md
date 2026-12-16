@@ -39,24 +39,23 @@ let mut ca = Calendar::new("CA", false);
 ca.add("New Year's Day", Date::new(2027, 1, 1).unwrap());
 ca.add("Canada Day", Date::new(2027, 7, 1).unwrap());
 
-let joint = Calendar::combine("US+CA", false, &[&us, &ca])?;
+let joint = Calendar::combine("US+CA", false, &[&us, &ca]).unwrap();
 
 // Canada Day (Thu Jul 1) shifts to Fri Jul 2; US Observed Jul 5 (Mon) shifts Jul 3–5 to Tue Jul 6
 assert_eq!(
     joint.try_get_calculated_business_day(
         Date::new(2027, 7, 1).unwrap(),
         BusinessDayCalculation::NextBusinessDay,
-    )?,
+    ).unwrap(),
     Date::new(2027, 7, 2).unwrap(),
 );
 assert_eq!(
     joint.try_get_calculated_business_day(
         Date::new(2027, 7, 4).unwrap(),
         BusinessDayCalculation::NextBusinessDay,
-    )?,
+    ).unwrap(),
     Date::new(2027, 7, 6).unwrap(),
 );
-# Ok::<(), business_calendar::CalendarError>(())
 ```
 
 ### Custom weekends & joint calculators (US + Israel)
@@ -70,13 +69,13 @@ use business_calendar::{
 let us = Calendar::new("US", false); // Sat + Sun weekend
 let il = Calendar::new("IL", false).with_weekends(WeekendMask::FRIDAY_SATURDAY); // Fri + Sat weekend
 
-let joint = CalendarIndex::from_calculators(vec![Arc::new(us), Arc::new(il)])?;
+let joint = CalendarIndex::from_calculators(vec![Arc::new(us), Arc::new(il)]).unwrap();
 // Friday 2027-07-02 is closed in IL -> shifts through Sat/Sun to Monday Jul 5
 assert_eq!(
     joint.try_get_calculated_business_day(
         Date::new(2027, 7, 2).unwrap(),
         BusinessDayCalculation::NextBusinessDay,
-    )?,
+    ).unwrap(),
     Date::new(2027, 7, 5).unwrap(),
 );
 // Modified Following on Saturday 2027-07-31 pulls back inside July to Thursday Jul 29
@@ -84,10 +83,9 @@ assert_eq!(
     joint.try_get_calculated_business_day(
         Date::new(2027, 7, 31).unwrap(),
         BusinessDayCalculation::NextBusinessDayThisMonthOrPrevious,
-    )?,
+    ).unwrap(),
     Date::new(2027, 7, 29).unwrap(),
 );
-# Ok::<(), business_calendar::CalendarError>(())
 ```
 
 ### Compiled `CalendarIndex` & inverse `nominal_range`
@@ -117,19 +115,18 @@ payments.number_of_repeats = 3;
 
 // 31 January 2027 is a Sunday: the payment moves to Monday 1 February.
 assert_eq!(
-    payments.get_all_dates(Date::new(2027, 12, 31).unwrap(), Some(&cal))?,
+    payments.get_all_dates(Date::new(2027, 12, 31).unwrap(), Some(&cal)).unwrap(),
     [
         Date::new(2027, 2, 1).unwrap(),
         Date::new(2027, 3, 1).unwrap(), // Sunday 28 February moves to Monday 1 March
         Date::new(2027, 3, 31).unwrap(),
     ],
 );
-assert!(payments.is_due(Date::new(2027, 3, 1).unwrap(), Some(&cal))?);
+assert!(payments.is_due(Date::new(2027, 3, 1).unwrap(), Some(&cal)).unwrap());
 let first: Vec<Occurrence> = payments
-    .occurrences(Date::new(2027, 2, 1).unwrap(), Date::new(2027, 2, 1).unwrap(), Some(&cal))?
-    .collect::<Result<_, _>>()?;
+    .occurrences(Date::new(2027, 2, 1).unwrap(), Date::new(2027, 2, 1).unwrap(), Some(&cal)).unwrap()
+    .collect::<Result<_, _>>().unwrap();
 assert_eq!(first[0].scheduled, Date::new(2027, 1, 31).unwrap());
-# Ok::<(), business_calendar::CalendarError>(())
 ```
 
 ## Optional Serde Feature
